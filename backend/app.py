@@ -73,6 +73,44 @@ EVENT_TAG_STYLES = {
 VEHICLE_CLASSES = {"car", "motorcycle", "motorbike", "bus", "truck", "bicycle"}
 
 
+class StatusItem:
+    def __init__(self, key, text="Waiting", fg=None):
+        self.key = key
+        self.text = text
+        self.fg = fg or COLORS["text"]
+        self.label_widget = None
+
+    def configure(self, text=None, fg=None, **kwargs):
+        if text is not None:
+            self.text = str(text)
+        if fg is not None:
+            self.fg = fg
+        if self.label_widget is not None:
+            try:
+                if self.label_widget.winfo_exists():
+                    cfg = {}
+                    if text is not None:
+                        cfg["text"] = self.text
+                    if fg is not None:
+                        cfg["fg"] = self.fg
+                    if cfg:
+                        self.label_widget.configure(**cfg)
+                else:
+                    self.label_widget = None
+            except Exception:
+                self.label_widget = None
+
+    def cget(self, option):
+        if option in ("text",):
+            return self.text
+        if option in ("fg", "foreground"):
+            return self.fg
+        return ""
+
+    def __getitem__(self, item):
+        return self.cget(item)
+
+
 class CCTVDesktopApp:
     def __init__(self, root):
         self.root = root
@@ -136,7 +174,20 @@ class CCTVDesktopApp:
             sensitivity=self.summary_settings.get("accident_sensitivity", 1.0),
         )
 
-        # Feature toggles
+        # System status values
+        self.status_values = {
+            "Connection": StatusItem("Connection", "Offline", COLORS["muted"]),
+            "Resolution / FPS": StatusItem("Resolution / FPS", "Auto  •  -- FPS", COLORS["text"]),
+            "AI engine": StatusItem("AI engine", "Ready", COLORS["text"]),
+            "Motion": StatusItem("Motion", "Waiting", COLORS["muted"]),
+            "Accidents": StatusItem("Accidents", "Monitoring", COLORS["green"]),
+            "Zone entry": StatusItem("Zone entry", "Setup needed", COLORS["yellow"]),
+            "Parking": StatusItem("Parking", "Setup needed", COLORS["yellow"]),
+            "Groups": StatusItem("Groups", "Waiting", COLORS["muted"]),
+            "Summary": StatusItem("Summary", "Waiting", COLORS["muted"]),
+        }
+
+        # Feature toggles & detection UI references
         self.enabled_features = {
             "accidents": True,
             "unauthorized": True,
@@ -144,6 +195,8 @@ class CCTVDesktopApp:
             "groups": True,
             "motion": True,
         }
+        self.detection_state_labels = {}
+        self.detection_rows = {}
 
         # Database
         self.group_database = None
@@ -381,11 +434,13 @@ class CCTVDesktopApp:
         self.live_page = tk.Frame(self.content_area, bg=COLORS["bg"])
         self.live_page.grid(row=0, column=0, sticky="nsew")
         self.live_page.grid_rowconfigure(0, weight=1)
-        self.live_page.grid_columnconfigure(1, weight=1)
+        self.live_page.grid_rowconfigure(1, weight=0)
+        self.live_page.grid_columnconfigure(0, weight=1)
+        self.live_page.grid_columnconfigure(1, weight=0)
 
-        self._build_sidebar(self.live_page)
         self._build_video_panel(self.live_page)
         self._build_inspector(self.live_page)
+        self._build_full_width_zones_bar(self.live_page)
 
         self.recordings_page = tk.Frame(self.content_area, bg=COLORS["bg"])
         self.recordings_page.grid(row=0, column=0, sticky="nsew")
@@ -526,191 +581,29 @@ class CCTVDesktopApp:
         card.pack(fill="x", padx=padx, pady=pady)
         return card
 
-    def _build_sidebar(self, parent):
-        outer = tk.Frame(parent, bg=COLORS["panel"], width=258)
-        outer.grid(row=0, column=0, sticky="ns")
-        outer.grid_propagate(False)
-
-        # Scrollable sidebar canvas for smaller screens
-        canvas = tk.Canvas(outer, bg=COLORS["panel"], highlightthickness=0, bd=0)
-        scrollbar = tk.Scrollbar(
-            outer, orient="vertical", command=canvas.yview, width=8
+    def _build_full_width_zones_bar(self, parent):
+        bar = tk.Frame(
+            parent,
+            bg=COLORS["panel"],
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
         )
-        sidebar = tk.Frame(canvas, bg=COLORS["panel"])
-        sidebar_window = canvas.create_window((0, 0), window=sidebar, anchor="nw")
+        bar.grid(row=1, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 10))
 
-        def _on_frame_configure(_event):
-            canvas.configure(scrollregion=canvas.bbox("all"))
+        # Title & Mode selection (Left side)
+        left_sec = tk.Frame(bar, bg=COLORS["panel"])
+        left_sec.pack(side="left", padx=(14, 16), pady=8)
 
-        def _on_canvas_configure(event):
-            canvas.itemconfigure(sidebar_window, width=event.width)
-
-        sidebar.bind("<Configure>", _on_frame_configure)
-        canvas.bind("<Configure>", _on_canvas_configure)
-        canvas.configure(yscrollcommand=scrollbar.set)
-
-        canvas.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
-
-        # Mouse wheel scrolling on sidebar
-        def _on_wheel(event):
-            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-
-        canvas.bind("<Enter>", lambda _e: canvas.bind_all("<MouseWheel>", _on_wheel))
-        canvas.bind("<Leave>", lambda _e: canvas.unbind_all("<MouseWheel>"))
-
-        # --- VIDEO SOURCE ---
-        self._section_title(sidebar, "VIDEO SOURCE", pady=(12, 4))
-        sources = self._make_card(sidebar)
-
-        selected = tk.Frame(sources, bg=COLORS["panel_hover"], height=48)
-        selected.pack(fill="x", padx=6, pady=(6, 6))
-        selected.pack_propagate(False)
-        tk.Frame(selected, bg=COLORS["accent"], width=3).pack(side="left", fill="y")
-        info = tk.Frame(selected, bg=COLORS["panel_hover"])
-        info.pack(side="left", fill="both", expand=True, padx=8, pady=6)
-        self.source_title_label = tk.Label(
-            info,
-            text="CH 01 · Webcam",
-            bg=COLORS["panel_hover"],
-            fg=COLORS["text"],
-            font=("Segoe UI", 8, "bold"),
-            anchor="w",
-        )
-        self.source_title_label.pack(fill="x")
-        self.source_sub_label = tk.Label(
-            info,
-            text="Camera index 0",
-            bg=COLORS["panel_hover"],
+        tk.Label(
+            left_sec,
+            text="ZONE CONFIGURATION",
+            bg=COLORS["panel"],
             fg=COLORS["muted"],
-            font=("Segoe UI", 7),
-            anchor="w",
-        )
-        self.source_sub_label.pack(fill="x")
-        self.source_dot = tk.Label(
-            selected,
-            text="●",
-            bg=COLORS["panel_hover"],
-            fg=COLORS["muted"],
-            font=("Segoe UI", 9),
-            padx=8,
-        )
-        self.source_dot.pack(side="right")
+            font=("Segoe UI", 7, "bold"),
+        ).pack(anchor="w", pady=(0, 4))
 
-        src_btns = tk.Frame(sources, bg=COLORS["panel_light"])
-        src_btns.pack(fill="x", padx=6, pady=(0, 6))
-        for text, cmd in (
-            ("Webcam", self._select_webcam),
-            ("Video file", self._select_video_file),
-            ("RTSP URL", self._select_rtsp_source),
-        ):
-            tk.Button(
-                src_btns,
-                text=text,
-                command=cmd,
-                bg=COLORS["panel_hover"],
-                fg=COLORS["text_soft"],
-                activebackground=COLORS["border_strong"],
-                activeforeground="white",
-                relief="flat",
-                font=("Segoe UI", 7, "bold"),
-                pady=5,
-                cursor="hand2",
-            ).pack(side="left", expand=True, fill="x", padx=2)
-
-        # --- PLAYBACK CONTROLS ---
-        self._section_title(sidebar, "LIVE CONTROLS")
-        controls = self._make_card(sidebar)
-
-        self.start_button = tk.Button(
-            controls,
-            text="▶  Start live view",
-            command=self._toggle_camera,
-            bg=COLORS["accent"],
-            fg="white",
-            activebackground=COLORS["accent_hover"],
-            activeforeground="white",
-            relief="flat",
-            font=("Segoe UI", 9, "bold"),
-            pady=9,
-            cursor="hand2",
-        )
-        self.start_button.pack(fill="x", padx=8, pady=(8, 6))
-
-        btn_row = tk.Frame(controls, bg=COLORS["panel_light"])
-        btn_row.pack(fill="x", padx=8, pady=(0, 8))
-        self.pause_button = tk.Button(
-            btn_row,
-            text="Pause",
-            command=self._toggle_pause,
-            bg=COLORS["panel_hover"],
-            fg=COLORS["text"],
-            activebackground=COLORS["border_strong"],
-            activeforeground="white",
-            relief="flat",
-            font=("Segoe UI", 8),
-            pady=6,
-            cursor="hand2",
-        )
-        self.pause_button.pack(side="left", expand=True, fill="x", padx=(0, 2))
-        tk.Button(
-            btn_row,
-            text="Snapshot",
-            command=self._save_snapshot,
-            bg=COLORS["panel_hover"],
-            fg=COLORS["text"],
-            activebackground=COLORS["border_strong"],
-            activeforeground="white",
-            relief="flat",
-            font=("Segoe UI", 8),
-            pady=6,
-            cursor="hand2",
-        ).pack(side="left", expand=True, fill="x", padx=(2, 0))
-
-        # --- AI DETECTION MODULES ---
-        self._section_title(sidebar, "AI DETECTION MODULES (CLICK TO TOGGLE)")
-        detection = self._make_card(sidebar)
-        self.detection_state_labels = {}
-        self.detection_rows = {}
-        module_specs = (
-            ("accidents", "Accident detection"),
-            ("unauthorized", "Person / animal zone"),
-            ("parking", "Illegal parking"),
-            ("groups", "Group forming"),
-            ("motion", "Motion detection"),
-        )
-        for key, label in module_specs:
-            row = tk.Frame(detection, bg=COLORS["panel_light"], cursor="hand2")
-            row.pack(fill="x", padx=8, pady=4)
-            lbl = tk.Label(
-                row,
-                text=label,
-                bg=COLORS["panel_light"],
-                fg=COLORS["text_soft"],
-                font=("Segoe UI", 8),
-                cursor="hand2",
-            )
-            lbl.pack(side="left")
-            state_lbl = tk.Label(
-                row,
-                text="Ready",
-                bg=COLORS["panel_light"],
-                fg=COLORS["green"],
-                font=("Segoe UI", 7, "bold"),
-                cursor="hand2",
-            )
-            state_lbl.pack(side="right")
-            for w in (row, lbl, state_lbl):
-                w.bind("<Button-1>", lambda _e, k=key: self._toggle_feature(k))
-            self.detection_state_labels[key] = state_lbl
-            self.detection_rows[key] = (row, lbl)
-
-        # --- ZONE MANAGER ---
-        self._section_title(sidebar, "ZONE CONFIGURATION")
-        zones_card = self._make_card(sidebar, pady=(0, 12))
-
-        mode_row = tk.Frame(zones_card, bg=COLORS["panel_light"])
-        mode_row.pack(fill="x", padx=8, pady=(8, 6))
+        mode_row = tk.Frame(left_sec, bg=COLORS["panel"])
+        mode_row.pack(side="left")
         self.zone_mode_btns = {}
         for mode_key, text, accent in (
             ("parking", "No-Parking", COLORS["orange"]),
@@ -723,36 +616,42 @@ class CCTVDesktopApp:
                 bg=accent if mode_key == "parking" else COLORS["panel_hover"],
                 fg="#0b111b" if mode_key == "parking" else COLORS["text_soft"],
                 relief="flat",
-                font=("Segoe UI", 7, "bold"),
-                pady=5,
+                font=("Segoe UI", 8, "bold"),
+                padx=12,
+                pady=4,
                 cursor="hand2",
             )
-            b.pack(side="left", expand=True, fill="x", padx=2)
+            b.pack(side="left", padx=2)
             self.zone_mode_btns[mode_key] = b
 
+        # Status & Guidance text (Center section)
+        mid_sec = tk.Frame(bar, bg=COLORS["panel"])
+        mid_sec.pack(side="left", fill="x", expand=True, padx=12, pady=6)
+
         self.zone_count_label = tk.Label(
-            zones_card,
+            mid_sec,
             text="Parking: 0 · Restricted: 0",
-            bg=COLORS["panel_light"],
+            bg=COLORS["panel"],
             fg=COLORS["text_soft"],
             font=("Segoe UI", 8, "bold"),
             anchor="w",
         )
-        self.zone_count_label.pack(fill="x", padx=10, pady=(2, 2))
+        self.zone_count_label.pack(anchor="w")
+
         self.zone_action_label = tk.Label(
-            zones_card,
+            mid_sec,
             text="Start video/camera, pick a zone type, then click Draw zone.",
-            bg=COLORS["panel_light"],
+            bg=COLORS["panel"],
             fg=COLORS["muted"],
             font=("Segoe UI", 7),
             anchor="w",
-            justify="left",
-            wraplength=216,
         )
-        self.zone_action_label.pack(fill="x", padx=10, pady=(0, 7))
+        self.zone_action_label.pack(anchor="w", pady=(2, 0))
 
-        actions = tk.Frame(zones_card, bg=COLORS["panel_light"])
-        actions.pack(fill="x", padx=8, pady=(0, 8))
+        # Action Buttons (Right side horizontally)
+        actions = tk.Frame(bar, bg=COLORS["panel"])
+        actions.pack(side="right", padx=12, pady=8)
+
         zone_actions = (
             ("Draw zone", self._start_zone_drawing, COLORS["accent"], "white"),
             ("Save zone", self._save_active_zone, COLORS["green"], "#071a14"),
@@ -761,7 +660,7 @@ class CCTVDesktopApp:
             ("Remove last", self._remove_last_zone, COLORS["panel_hover"], COLORS["text_soft"]),
             ("Clear all", self._clear_mode_zones, COLORS["red_bg"], COLORS["red"]),
         )
-        for index, (text, command, bg_col, fg_col) in enumerate(zone_actions):
+        for text, command, bg_col, fg_col in zone_actions:
             btn = tk.Button(
                 actions,
                 text=text,
@@ -771,17 +670,16 @@ class CCTVDesktopApp:
                 activebackground=COLORS["border_strong"],
                 activeforeground="white",
                 relief="flat",
-                font=("Segoe UI", 7, "bold"),
+                font=("Segoe UI", 8, "bold"),
+                padx=10,
                 pady=5,
                 cursor="hand2",
             )
-            btn.grid(row=index // 2, column=index % 2, sticky="ew", padx=2, pady=2)
-        actions.grid_columnconfigure(0, weight=1)
-        actions.grid_columnconfigure(1, weight=1)
+            btn.pack(side="left", padx=3)
 
     def _build_video_panel(self, parent):
         center = tk.Frame(parent, bg=COLORS["bg"])
-        center.grid(row=0, column=1, sticky="nsew", padx=10, pady=10)
+        center.grid(row=0, column=0, sticky="nsew", padx=(10, 5), pady=10)
         center.grid_rowconfigure(0, weight=1)
         center.grid_columnconfigure(0, weight=1)
 
@@ -894,86 +792,122 @@ class CCTVDesktopApp:
 
     def _build_inspector(self, parent):
         inspector = tk.Frame(parent, bg=COLORS["panel"], width=308)
-        inspector.grid(row=0, column=2, sticky="ns")
+        inspector.grid(row=0, column=1, sticky="ns", padx=(5, 10), pady=10)
         inspector.grid_propagate(False)
 
-        # --- SESSION ALERT COUNTS (KPIs) ---
-        self._section_title(inspector, "SESSION ALERTS", pady=(12, 4))
-        kpi_grid = tk.Frame(inspector, bg=COLORS["panel"])
-        kpi_grid.pack(fill="x", padx=12, pady=(0, 6))
         self.kpi_labels = {}
-        kpi_specs = (
-            ("accident", "Accidents", COLORS["red"]),
-            ("illegal_parking", "Parking", COLORS["orange"]),
-            ("unauthorized_entry", "Zone Entry", COLORS["magenta"]),
-            ("group_forming", "Groups", COLORS["cyan"]),
-        )
-        for idx, (key, label, color) in enumerate(kpi_specs):
-            tile = tk.Frame(
-                kpi_grid,
-                bg=COLORS["panel_light"],
-                highlightthickness=1,
-                highlightbackground=COLORS["border"],
-            )
-            tile.grid(row=idx // 2, column=idx % 2, sticky="ew", padx=2, pady=2)
-            tk.Frame(tile, bg=color, height=2).pack(fill="x")
-            val_lbl = tk.Label(
-                tile,
-                text="0",
-                bg=COLORS["panel_light"],
-                fg=color,
-                font=("Segoe UI", 14, "bold"),
-            )
-            val_lbl.pack(pady=(4, 0))
-            tk.Label(
-                tile,
-                text=label,
-                bg=COLORS["panel_light"],
-                fg=COLORS["muted"],
-                font=("Segoe UI", 7),
-            ).pack(pady=(0, 5))
-            self.kpi_labels[key] = val_lbl
-        kpi_grid.grid_columnconfigure(0, weight=1)
-        kpi_grid.grid_columnconfigure(1, weight=1)
 
-        # --- SYSTEM STATUS ---
-        self._section_title(inspector, "SYSTEM STATUS", pady=(8, 4))
-        status = self._make_card(inspector, pady=(0, 6))
-        self.status_values = {}
-        for label, value in (
-            ("Connection", "Offline"),
-            ("Resolution / FPS", "Auto  •  -- FPS"),
-            ("AI engine", "Ready"),
-            ("Motion", "Waiting"),
-            ("Accidents", "Monitoring"),
-            ("Zone entry", "Setup needed"),
-            ("Parking", "Setup needed"),
-            ("Groups", "Waiting"),
-            ("Summary", "Waiting"),
+        # --- VIDEO SOURCE ---
+        self._section_title(inspector, "VIDEO SOURCE", pady=(12, 4))
+        sources = self._make_card(inspector)
+
+        selected = tk.Frame(sources, bg=COLORS["panel_hover"], height=48)
+        selected.pack(fill="x", padx=6, pady=(6, 6))
+        selected.pack_propagate(False)
+        tk.Frame(selected, bg=COLORS["accent"], width=3).pack(side="left", fill="y")
+        info = tk.Frame(selected, bg=COLORS["panel_hover"])
+        info.pack(side="left", fill="both", expand=True, padx=8, pady=6)
+        self.source_title_label = tk.Label(
+            info,
+            text="CH 01 · Webcam",
+            bg=COLORS["panel_hover"],
+            fg=COLORS["text"],
+            font=("Segoe UI", 8, "bold"),
+            anchor="w",
+        )
+        self.source_title_label.pack(fill="x")
+        self.source_sub_label = tk.Label(
+            info,
+            text="Camera index 0",
+            bg=COLORS["panel_hover"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 7),
+            anchor="w",
+        )
+        self.source_sub_label.pack(fill="x")
+        self.source_dot = tk.Label(
+            selected,
+            text="●",
+            bg=COLORS["panel_hover"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 9),
+            padx=8,
+        )
+        self.source_dot.pack(side="right")
+
+        src_btns = tk.Frame(sources, bg=COLORS["panel_light"])
+        src_btns.pack(fill="x", padx=6, pady=(0, 6))
+        for text, cmd in (
+            ("Webcam", self._select_webcam),
+            ("Video file", self._select_video_file),
+            ("RTSP URL", self._select_rtsp_source),
         ):
-            row = tk.Frame(status, bg=COLORS["panel_light"])
-            row.pack(fill="x", padx=10, pady=3)
-            tk.Label(
-                row,
-                text=label,
-                bg=COLORS["panel_light"],
-                fg=COLORS["muted"],
-                font=("Segoe UI", 7),
-            ).pack(side="left")
-            val = tk.Label(
-                row,
-                text=value,
-                bg=COLORS["panel_light"],
-                fg=COLORS["text"],
+            tk.Button(
+                src_btns,
+                text=text,
+                command=cmd,
+                bg=COLORS["panel_hover"],
+                fg=COLORS["text_soft"],
+                activebackground=COLORS["border_strong"],
+                activeforeground="white",
+                relief="flat",
                 font=("Segoe UI", 7, "bold"),
-            )
-            val.pack(side="right")
-            self.status_values[label] = val
-        tk.Frame(status, bg=COLORS["panel_light"], height=4).pack()
+                pady=5,
+                cursor="hand2",
+            ).pack(side="left", expand=True, fill="x", padx=2)
+
+        # --- PLAYBACK CONTROLS ---
+        self._section_title(inspector, "LIVE CONTROLS")
+        controls = self._make_card(inspector)
+
+        self.start_button = tk.Button(
+            controls,
+            text="▶  Start live view",
+            command=self._toggle_camera,
+            bg=COLORS["accent"],
+            fg="white",
+            activebackground=COLORS["accent_hover"],
+            activeforeground="white",
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+            pady=9,
+            cursor="hand2",
+        )
+        self.start_button.pack(fill="x", padx=8, pady=(8, 6))
+
+        btn_row = tk.Frame(controls, bg=COLORS["panel_light"])
+        btn_row.pack(fill="x", padx=8, pady=(0, 8))
+        self.pause_button = tk.Button(
+            btn_row,
+            text="Pause",
+            command=self._toggle_pause,
+            bg=COLORS["panel_hover"],
+            fg=COLORS["text"],
+            activebackground=COLORS["border_strong"],
+            activeforeground="white",
+            relief="flat",
+            font=("Segoe UI", 8),
+            pady=6,
+            cursor="hand2",
+        )
+        self.pause_button.pack(side="left", expand=True, fill="x", padx=(0, 2))
+        tk.Button(
+            btn_row,
+            text="Snapshot",
+            command=self._save_snapshot,
+            bg=COLORS["panel_hover"],
+            fg=COLORS["text"],
+            activebackground=COLORS["border_strong"],
+            activeforeground="white",
+            relief="flat",
+            font=("Segoe UI", 8),
+            pady=6,
+            cursor="hand2",
+        ).pack(side="left", expand=True, fill="x", padx=(2, 0))
 
         # --- EVENT LOG ---
         log_hdr = tk.Frame(inspector, bg=COLORS["panel"])
-        log_hdr.pack(fill="x", padx=12, pady=(8, 4))
+        log_hdr.pack(fill="x", padx=12, pady=(12, 4))
         tk.Label(
             log_hdr,
             text="RECENT EVENTS",
@@ -1421,32 +1355,77 @@ class CCTVDesktopApp:
             _set("motion", "Active" if self.running else "Ready", COLORS["green"])
 
     # ------------------------------------------------------------------
-    # Settings Dialog (Summary + Detection Thresholds)
+    # Settings Dialog (Summary + Detection Thresholds + System Status)
     # ------------------------------------------------------------------
 
     def _open_settings(self):
         dialog = tk.Toplevel(self.root)
         dialog.title("CCTV Settings")
         dialog.configure(bg=COLORS["bg"])
-        dialog.geometry("580x590")
+        dialog.geometry("580x720")
         dialog.resizable(False, False)
         dialog.transient(self.root)
         dialog.grab_set()
+
+        def _close_dialog():
+            for item in self.status_values.values():
+                item.label_widget = None
+            dialog.destroy()
+
+        dialog.protocol("WM_DELETE_WINDOW", _close_dialog)
 
         tk.Label(
             dialog,
             text="CCTV & Detection Settings",
             bg=COLORS["bg"],
             fg=COLORS["text"],
-            font=("Segoe UI", 15, "bold"),
-        ).pack(anchor="w", padx=24, pady=(18, 2))
+            font=("Segoe UI", 14, "bold"),
+        ).pack(anchor="w", padx=24, pady=(14, 2))
         tk.Label(
             dialog,
-            text="Configure summary schedule and AI detection thresholds.",
+            text="Configure summary schedule, AI detection thresholds, and view system status.",
             bg=COLORS["bg"],
             fg=COLORS["muted"],
-            font=("Segoe UI", 9),
-        ).pack(anchor="w", padx=24, pady=(0, 12))
+            font=("Segoe UI", 8),
+        ).pack(anchor="w", padx=24, pady=(0, 8))
+
+        # --- SYSTEM STATUS CARD ---
+        status_form = tk.Frame(
+            dialog,
+            bg=COLORS["panel"],
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+        )
+        status_form.pack(fill="x", padx=24, pady=(0, 10))
+
+        tk.Label(
+            status_form,
+            text="SYSTEM STATUS",
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 7, "bold"),
+        ).pack(anchor="w", padx=16, pady=(8, 4))
+
+        for label, item in self.status_values.items():
+            row = tk.Frame(status_form, bg=COLORS["panel_light"])
+            row.pack(fill="x", padx=14, pady=2)
+            tk.Label(
+                row,
+                text=label,
+                bg=COLORS["panel_light"],
+                fg=COLORS["muted"],
+                font=("Segoe UI", 7),
+            ).pack(side="left")
+            val_lbl = tk.Label(
+                row,
+                text=item.text,
+                bg=COLORS["panel_light"],
+                fg=item.fg,
+                font=("Segoe UI", 7, "bold"),
+            )
+            val_lbl.pack(side="right")
+            item.label_widget = val_lbl
+        tk.Frame(status_form, bg=COLORS["panel_light"], height=4).pack()
 
         # Summary card
         form = tk.Frame(
@@ -1455,27 +1434,27 @@ class CCTVDesktopApp:
             highlightthickness=1,
             highlightbackground=COLORS["border"],
         )
-        form.pack(fill="x", padx=24, pady=(0, 12))
+        form.pack(fill="x", padx=24, pady=(0, 10))
         tk.Label(
             form, text="SUMMARY SCHEDULE", bg=COLORS["panel"], fg=COLORS["muted"],
             font=("Segoe UI", 7, "bold"),
-        ).pack(anchor="w", padx=16, pady=(12, 6))
+        ).pack(anchor="w", padx=16, pady=(10, 4))
 
         interval_row = tk.Frame(form, bg=COLORS["panel"])
-        interval_row.pack(fill="x", padx=16, pady=4)
+        interval_row.pack(fill="x", padx=16, pady=3)
         tk.Label(
             interval_row, text="Generate summary every", bg=COLORS["panel"],
-            fg=COLORS["text"], font=("Segoe UI", 9),
+            fg=COLORS["text"], font=("Segoe UI", 8),
         ).pack(side="left")
         interval_var = tk.StringVar(master=dialog, value=str(self.summary_settings["interval_hours"]))
         tk.Spinbox(
             interval_row, from_=1, to=24, width=5, textvariable=interval_var,
             bg=COLORS["panel_light"], fg=COLORS["text"],
-            buttonbackground=COLORS["panel_hover"], relief="flat", font=("Segoe UI", 9),
+            buttonbackground=COLORS["panel_hover"], relief="flat", font=("Segoe UI", 8),
         ).pack(side="left", padx=(10, 6))
         tk.Label(
             interval_row, text="hour(s)", bg=COLORS["panel"],
-            fg=COLORS["muted"], font=("Segoe UI", 9),
+            fg=COLORS["muted"], font=("Segoe UI", 8),
         ).pack(side="left")
 
         daily_merge_var = tk.BooleanVar(
@@ -1485,25 +1464,25 @@ class CCTVDesktopApp:
             form, text="Merge interval summaries after each 24-hour cycle",
             variable=daily_merge_var, bg=COLORS["panel"], fg=COLORS["text"],
             activebackground=COLORS["panel"], activeforeground=COLORS["text"],
-            selectcolor=COLORS["panel_light"], font=("Segoe UI", 9),
-        ).pack(anchor="w", padx=14, pady=4)
+            selectcolor=COLORS["panel_light"], font=("Segoe UI", 8),
+        ).pack(anchor="w", padx=14, pady=3)
 
         tk.Label(
             form, text="Output folder", bg=COLORS["panel"], fg=COLORS["muted"],
             font=("Segoe UI", 8, "bold"),
-        ).pack(anchor="w", padx=16, pady=(6, 3))
+        ).pack(anchor="w", padx=16, pady=(4, 2))
         output_row = tk.Frame(form, bg=COLORS["panel"])
-        output_row.pack(fill="x", padx=16, pady=(0, 12))
+        output_row.pack(fill="x", padx=16, pady=(0, 8))
         output_var = tk.StringVar(master=dialog, value=self.summary_settings["output_directory"])
         tk.Entry(
             output_row, textvariable=output_var, bg=COLORS["panel_light"],
             fg=COLORS["text"], insertbackground=COLORS["text"], relief="flat", font=("Segoe UI", 8),
-        ).pack(side="left", fill="x", expand=True, ipady=6)
+        ).pack(side="left", fill="x", expand=True, ipady=4)
         tk.Button(
             output_row, text="Browse",
             command=lambda: self._choose_summary_folder(output_var, dialog),
             bg=COLORS["panel_hover"], fg=COLORS["text"], relief="flat",
-            font=("Segoe UI", 8, "bold"), padx=12, pady=5, cursor="hand2",
+            font=("Segoe UI", 8, "bold"), padx=10, pady=4, cursor="hand2",
         ).pack(side="left", padx=(6, 0))
 
         # Detection settings card
@@ -1513,17 +1492,17 @@ class CCTVDesktopApp:
             highlightthickness=1,
             highlightbackground=COLORS["border"],
         )
-        det_form.pack(fill="x", padx=24, pady=(0, 14))
+        det_form.pack(fill="x", padx=24, pady=(0, 10))
         tk.Label(
             det_form, text="DETECTION THRESHOLDS", bg=COLORS["panel"], fg=COLORS["muted"],
             font=("Segoe UI", 7, "bold"),
-        ).pack(anchor="w", padx=16, pady=(12, 6))
+        ).pack(anchor="w", padx=16, pady=(10, 4))
 
         dwell_row = tk.Frame(det_form, bg=COLORS["panel"])
-        dwell_row.pack(fill="x", padx=16, pady=4)
+        dwell_row.pack(fill="x", padx=16, pady=3)
         tk.Label(
             dwell_row, text="Illegal parking dwell time (seconds)", bg=COLORS["panel"],
-            fg=COLORS["text"], font=("Segoe UI", 9),
+            fg=COLORS["text"], font=("Segoe UI", 8),
         ).pack(side="left")
         dwell_var = tk.StringVar(
             master=dialog, value=str(self.summary_settings.get("parking_dwell_seconds", 15))
@@ -1531,14 +1510,14 @@ class CCTVDesktopApp:
         tk.Spinbox(
             dwell_row, from_=2, to=120, width=6, textvariable=dwell_var,
             bg=COLORS["panel_light"], fg=COLORS["text"],
-            buttonbackground=COLORS["panel_hover"], relief="flat", font=("Segoe UI", 9),
+            buttonbackground=COLORS["panel_hover"], relief="flat", font=("Segoe UI", 8),
         ).pack(side="right")
 
         grp_row = tk.Frame(det_form, bg=COLORS["panel"])
-        grp_row.pack(fill="x", padx=16, pady=4)
+        grp_row.pack(fill="x", padx=16, pady=3)
         tk.Label(
             grp_row, text="Minimum people for group alert", bg=COLORS["panel"],
-            fg=COLORS["text"], font=("Segoe UI", 9),
+            fg=COLORS["text"], font=("Segoe UI", 8),
         ).pack(side="left")
         grp_var = tk.StringVar(
             master=dialog, value=str(self.summary_settings.get("group_min_size", 2))
@@ -1546,14 +1525,14 @@ class CCTVDesktopApp:
         tk.Spinbox(
             grp_row, from_=2, to=15, width=6, textvariable=grp_var,
             bg=COLORS["panel_light"], fg=COLORS["text"],
-            buttonbackground=COLORS["panel_hover"], relief="flat", font=("Segoe UI", 9),
+            buttonbackground=COLORS["panel_hover"], relief="flat", font=("Segoe UI", 8),
         ).pack(side="right")
 
         sens_row = tk.Frame(det_form, bg=COLORS["panel"])
-        sens_row.pack(fill="x", padx=16, pady=4)
+        sens_row.pack(fill="x", padx=16, pady=3)
         tk.Label(
             sens_row, text="Accident detection sensitivity (0.5 - 2.0)", bg=COLORS["panel"],
-            fg=COLORS["text"], font=("Segoe UI", 9),
+            fg=COLORS["text"], font=("Segoe UI", 8),
         ).pack(side="left")
         sens_var = tk.StringVar(
             master=dialog, value=str(self.summary_settings.get("accident_sensitivity", 1.0))
@@ -1561,7 +1540,7 @@ class CCTVDesktopApp:
         tk.Spinbox(
             sens_row, from_=0.5, to=2.0, increment=0.1, width=6, textvariable=sens_var,
             bg=COLORS["panel_light"], fg=COLORS["text"],
-            buttonbackground=COLORS["panel_hover"], relief="flat", font=("Segoe UI", 9),
+            buttonbackground=COLORS["panel_hover"], relief="flat", font=("Segoe UI", 8),
         ).pack(side="right")
 
         animals_var = tk.BooleanVar(
@@ -1571,8 +1550,8 @@ class CCTVDesktopApp:
             det_form, text="Detect animals entering restricted zones (dog, cat, cow, etc.)",
             variable=animals_var, bg=COLORS["panel"], fg=COLORS["text"],
             activebackground=COLORS["panel"], activeforeground=COLORS["text"],
-            selectcolor=COLORS["panel_light"], font=("Segoe UI", 9),
-        ).pack(anchor="w", padx=14, pady=3)
+            selectcolor=COLORS["panel_light"], font=("Segoe UI", 8),
+        ).pack(anchor="w", padx=14, pady=2)
 
         sound_var = tk.BooleanVar(
             master=dialog, value=self.summary_settings.get("sound_alerts", True)
@@ -1581,8 +1560,8 @@ class CCTVDesktopApp:
             det_form, text="Play audible alert beep for critical events",
             variable=sound_var, bg=COLORS["panel"], fg=COLORS["text"],
             activebackground=COLORS["panel"], activeforeground=COLORS["text"],
-            selectcolor=COLORS["panel_light"], font=("Segoe UI", 9),
-        ).pack(anchor="w", padx=14, pady=3)
+            selectcolor=COLORS["panel_light"], font=("Segoe UI", 8),
+        ).pack(anchor="w", padx=14, pady=2)
 
         loop_var = tk.BooleanVar(
             master=dialog, value=self.summary_settings.get("loop_video", True)
@@ -1591,26 +1570,26 @@ class CCTVDesktopApp:
             det_form, text="Loop video files automatically",
             variable=loop_var, bg=COLORS["panel"], fg=COLORS["text"],
             activebackground=COLORS["panel"], activeforeground=COLORS["text"],
-            selectcolor=COLORS["panel_light"], font=("Segoe UI", 9),
-        ).pack(anchor="w", padx=14, pady=(3, 12))
+            selectcolor=COLORS["panel_light"], font=("Segoe UI", 8),
+        ).pack(anchor="w", padx=14, pady=(2, 8))
 
         buttons = tk.Frame(dialog, bg=COLORS["bg"])
-        buttons.pack(fill="x", padx=24, pady=(0, 18))
+        buttons.pack(fill="x", padx=24, pady=(0, 14))
         tk.Button(
-            buttons, text="Cancel", command=dialog.destroy,
+            buttons, text="Cancel", command=_close_dialog,
             bg=COLORS["panel_hover"], fg=COLORS["text"],
             activebackground=COLORS["border"], relief="flat",
-            font=("Segoe UI", 9), padx=16, pady=8, cursor="hand2",
+            font=("Segoe UI", 8), padx=14, pady=6, cursor="hand2",
         ).pack(side="right", padx=(8, 0))
         tk.Button(
             buttons, text="Save settings",
             command=lambda: self._save_summary_settings(
-                dialog, interval_var, daily_merge_var, output_var,
+                _close_dialog, interval_var, daily_merge_var, output_var,
                 dwell_var, grp_var, sens_var, animals_var, sound_var, loop_var,
             ),
             bg=COLORS["accent"], fg="white",
             activebackground=COLORS["accent_hover"], relief="flat",
-            font=("Segoe UI", 9, "bold"), padx=18, pady=8, cursor="hand2",
+            font=("Segoe UI", 8, "bold"), padx=16, pady=6, cursor="hand2",
         ).pack(side="right")
 
     def _choose_summary_folder(self, output_var, parent):
@@ -1623,7 +1602,7 @@ class CCTVDesktopApp:
             output_var.set(folder)
 
     def _save_summary_settings(
-        self, dialog, interval_var, daily_merge_var, output_var,
+        self, close_dialog_fn, interval_var, daily_merge_var, output_var,
         dwell_var, grp_var, sens_var, animals_var, sound_var, loop_var,
     ):
         try:
@@ -1644,7 +1623,7 @@ class CCTVDesktopApp:
             if not 0.5 <= accident_sensitivity <= 2.0:
                 raise ValueError("Accident sensitivity must be between 0.5 and 2.0.")
         except (ValueError, OSError) as exc:
-            messagebox.showerror("Invalid settings", str(exc), parent=dialog)
+            messagebox.showerror("Invalid settings", str(exc))
             return
 
         settings = {
@@ -1664,7 +1643,7 @@ class CCTVDesktopApp:
             with self.summary_settings_path.open("w", encoding="utf-8") as settings_file:
                 json.dump(settings, settings_file, indent=2)
         except OSError as exc:
-            messagebox.showerror("Could not save settings", str(exc), parent=dialog)
+            messagebox.showerror("Could not save settings", str(exc))
             return
 
         self.summary_settings = settings
@@ -1679,7 +1658,7 @@ class CCTVDesktopApp:
             f"animals: {'on' if settings['detect_animals'] else 'off'}).",
             category="info",
         )
-        dialog.destroy()
+        close_dialog_fn()
 
     # ------------------------------------------------------------------
     # Unified Zone Drawing (No-Parking & Restricted)
@@ -2748,16 +2727,13 @@ class CCTVDesktopApp:
     def _update_frame(self, rgb, timestamp):
         if not self.running:
             return
-        image = Image.fromarray(rgb)
         label_width = max(self.video_label.winfo_width(), 1)
         label_height = max(self.video_label.winfo_height(), 1)
-        image.thumbnail((label_width, label_height), Image.Resampling.LANCZOS)
+        resized_rgb = cv2.resize(rgb, (label_width, label_height), interpolation=cv2.INTER_LINEAR)
+        image = Image.fromarray(resized_rgb)
         self.frame_size = (rgb.shape[1], rgb.shape[0])
-        self.displayed_frame_size = image.size
-        self.displayed_frame_offset = (
-            (label_width - image.width) // 2,
-            (label_height - image.height) // 2,
-        )
+        self.displayed_frame_size = (label_width, label_height)
+        self.displayed_frame_offset = (0, 0)
         self.photo = ImageTk.PhotoImage(image)
         self.video_label.configure(image=self.photo)
         self.timestamp_label.configure(text=timestamp.strftime("%d %b %Y  •  %H:%M:%S"))
