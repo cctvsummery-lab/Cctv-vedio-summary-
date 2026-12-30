@@ -27,6 +27,7 @@ from backend.analysis.motion_detection import MotionDetector
 from backend.camera.stream import CameraStream
 from backend.detection.yolo_detector import ObjectDetector
 from backend.storage.database import GroupDatabase
+from backend.summarization.pdf_generator import convert_text_summary_to_pdf, generate_pdf_report
 from backend.summarization.segment_generator import SegmentGenerator
 
 try:
@@ -241,6 +242,10 @@ class CCTVDesktopApp:
         }
         self._banner_clear_job = None
         self._last_beep_time = 0.0
+
+        # Recordings navigation state
+        self.current_recording_date_folder = None
+        self._recording_folder_keys = {}
 
         # Build UI
         self._configure_ttk_styles()
@@ -1006,6 +1011,20 @@ class CCTVDesktopApp:
             fg=COLORS["text"],
             font=("Segoe UI", 16, "bold"),
         ).pack(side="left")
+
+        self.recordings_back_btn = tk.Button(
+            top,
+            text="← Back to Folders",
+            command=self._nav_back_to_date_folders,
+            bg=COLORS["panel_hover"],
+            fg=COLORS["text"],
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+            padx=14,
+            pady=6,
+            cursor="hand2",
+        )
+
         tk.Button(
             top,
             text="Open Folder",
@@ -1065,14 +1084,6 @@ class CCTVDesktopApp:
         self.recordings_tree = ttk.Treeview(
             table_frame, columns=cols, show="headings", style="CCTV.Treeview"
         )
-        for col, title, width in (
-            ("name", "File Name", 520),
-            ("type", "Type", 120),
-            ("size", "Size", 120),
-            ("modified", "Modified", 200),
-        ):
-            self.recordings_tree.heading(col, text=title)
-            self.recordings_tree.column(col, width=width, anchor="w")
         self.recordings_tree.pack(fill="both", expand=True, padx=1, pady=1)
         self.recordings_tree.bind("<Double-1>", lambda _e: self._open_selected_recording())
         self._recording_paths = {}
@@ -1355,77 +1366,32 @@ class CCTVDesktopApp:
             _set("motion", "Active" if self.running else "Ready", COLORS["green"])
 
     # ------------------------------------------------------------------
-    # Settings Dialog (Summary + Detection Thresholds + System Status)
+    # Settings Dialog (Summary + Detection Thresholds)
     # ------------------------------------------------------------------
 
     def _open_settings(self):
         dialog = tk.Toplevel(self.root)
         dialog.title("CCTV Settings")
         dialog.configure(bg=COLORS["bg"])
-        dialog.geometry("580x720")
+        dialog.geometry("580x570")
         dialog.resizable(False, False)
         dialog.transient(self.root)
         dialog.grab_set()
-
-        def _close_dialog():
-            for item in self.status_values.values():
-                item.label_widget = None
-            dialog.destroy()
-
-        dialog.protocol("WM_DELETE_WINDOW", _close_dialog)
 
         tk.Label(
             dialog,
             text="CCTV & Detection Settings",
             bg=COLORS["bg"],
             fg=COLORS["text"],
-            font=("Segoe UI", 14, "bold"),
-        ).pack(anchor="w", padx=24, pady=(14, 2))
+            font=("Segoe UI", 15, "bold"),
+        ).pack(anchor="w", padx=24, pady=(18, 2))
         tk.Label(
             dialog,
-            text="Configure summary schedule, AI detection thresholds, and view system status.",
+            text="Configure summary schedule and AI detection thresholds.",
             bg=COLORS["bg"],
             fg=COLORS["muted"],
-            font=("Segoe UI", 8),
-        ).pack(anchor="w", padx=24, pady=(0, 8))
-
-        # --- SYSTEM STATUS CARD ---
-        status_form = tk.Frame(
-            dialog,
-            bg=COLORS["panel"],
-            highlightthickness=1,
-            highlightbackground=COLORS["border"],
-        )
-        status_form.pack(fill="x", padx=24, pady=(0, 10))
-
-        tk.Label(
-            status_form,
-            text="SYSTEM STATUS",
-            bg=COLORS["panel"],
-            fg=COLORS["muted"],
-            font=("Segoe UI", 7, "bold"),
-        ).pack(anchor="w", padx=16, pady=(8, 4))
-
-        for label, item in self.status_values.items():
-            row = tk.Frame(status_form, bg=COLORS["panel_light"])
-            row.pack(fill="x", padx=14, pady=2)
-            tk.Label(
-                row,
-                text=label,
-                bg=COLORS["panel_light"],
-                fg=COLORS["muted"],
-                font=("Segoe UI", 7),
-            ).pack(side="left")
-            val_lbl = tk.Label(
-                row,
-                text=item.text,
-                bg=COLORS["panel_light"],
-                fg=item.fg,
-                font=("Segoe UI", 7, "bold"),
-            )
-            val_lbl.pack(side="right")
-            item.label_widget = val_lbl
-        tk.Frame(status_form, bg=COLORS["panel_light"], height=4).pack()
+            font=("Segoe UI", 9),
+        ).pack(anchor="w", padx=24, pady=(0, 12))
 
         # Summary card
         form = tk.Frame(
@@ -1574,22 +1540,22 @@ class CCTVDesktopApp:
         ).pack(anchor="w", padx=14, pady=(2, 8))
 
         buttons = tk.Frame(dialog, bg=COLORS["bg"])
-        buttons.pack(fill="x", padx=24, pady=(0, 14))
+        buttons.pack(fill="x", padx=24, pady=(0, 18))
         tk.Button(
-            buttons, text="Cancel", command=_close_dialog,
+            buttons, text="Cancel", command=dialog.destroy,
             bg=COLORS["panel_hover"], fg=COLORS["text"],
             activebackground=COLORS["border"], relief="flat",
-            font=("Segoe UI", 8), padx=14, pady=6, cursor="hand2",
+            font=("Segoe UI", 9), padx=16, pady=8, cursor="hand2",
         ).pack(side="right", padx=(8, 0))
         tk.Button(
             buttons, text="Save settings",
             command=lambda: self._save_summary_settings(
-                _close_dialog, interval_var, daily_merge_var, output_var,
+                dialog, interval_var, daily_merge_var, output_var,
                 dwell_var, grp_var, sens_var, animals_var, sound_var, loop_var,
             ),
             bg=COLORS["accent"], fg="white",
             activebackground=COLORS["accent_hover"], relief="flat",
-            font=("Segoe UI", 8, "bold"), padx=16, pady=6, cursor="hand2",
+            font=("Segoe UI", 9, "bold"), padx=18, pady=8, cursor="hand2",
         ).pack(side="right")
 
     def _choose_summary_folder(self, output_var, parent):
@@ -1602,7 +1568,7 @@ class CCTVDesktopApp:
             output_var.set(folder)
 
     def _save_summary_settings(
-        self, close_dialog_fn, interval_var, daily_merge_var, output_var,
+        self, dialog, interval_var, daily_merge_var, output_var,
         dwell_var, grp_var, sens_var, animals_var, sound_var, loop_var,
     ):
         try:
@@ -1623,7 +1589,7 @@ class CCTVDesktopApp:
             if not 0.5 <= accident_sensitivity <= 2.0:
                 raise ValueError("Accident sensitivity must be between 0.5 and 2.0.")
         except (ValueError, OSError) as exc:
-            messagebox.showerror("Invalid settings", str(exc))
+            messagebox.showerror("Invalid settings", str(exc), parent=dialog)
             return
 
         settings = {
@@ -1658,7 +1624,7 @@ class CCTVDesktopApp:
             f"animals: {'on' if settings['detect_animals'] else 'off'}).",
             category="info",
         )
-        close_dialog_fn()
+        dialog.destroy()
 
     # ------------------------------------------------------------------
     # Unified Zone Drawing (No-Parking & Restricted)
@@ -2858,39 +2824,204 @@ class CCTVDesktopApp:
         folder.mkdir(parents=True, exist_ok=True)
         self._open_path_with_os(folder)
 
+    def _nav_back_to_date_folders(self):
+        self.current_recording_date_folder = None
+        self._refresh_recordings_list()
+
     def _open_selected_recording(self):
         selected = self.recordings_tree.selection()
         if not selected:
             return
-        path = self._recording_paths.get(selected[0])
-        if path and path.exists():
-            self._open_path_with_os(path)
+        item_id = selected[0]
+
+        if self.current_recording_date_folder is None:
+            date_key = self._recording_folder_keys.get(item_id)
+            if date_key:
+                self.current_recording_date_folder = date_key
+                self._refresh_recordings_list()
+        else:
+            path = self._recording_paths.get(item_id)
+            if path and path.exists():
+                if path.suffix.lower() == ".txt":
+                    pdf_file = convert_text_summary_to_pdf(path)
+                    if pdf_file and pdf_file.exists():
+                        path = pdf_file
+                self._open_path_with_os(path)
+            else:
+                self._open_summary_folder()
 
     def _refresh_recordings_list(self):
         folder = Path(self.summary_settings["output_directory"])
-        self.recordings_path_label.configure(text=f"Folder: {folder}")
         for item in self.recordings_tree.get_children():
             self.recordings_tree.delete(item)
         self._recording_paths.clear()
+        self._recording_folder_keys.clear()
+
+        if self.current_recording_date_folder is None:
+            self.recordings_back_btn.pack_forget()
+            self.recordings_path_label.configure(
+                text=f"Folder: {folder}  •  Double-click a Dated Folder to view video & PDF summaries"
+            )
+        else:
+            self.recordings_back_btn.pack(side="left", padx=(16, 0))
+            self.recordings_path_label.configure(
+                text=f"Folder: {folder} / 📁 {self.current_recording_date_folder}"
+            )
 
         if not folder.exists():
             return
-        files = sorted(
-            (p for p in folder.rglob("*") if p.is_file()),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        for path in files[:300]:
+
+        # Gather all recording files excluding hidden temporary work directories
+        files = []
+        for p in folder.rglob("*"):
+            if p.is_file() and not any(part.startswith(".") for part in p.relative_to(folder).parts):
+                files.append(p)
+
+        # Group files into Dated Folders (YYYY-MM-DD)
+        date_groups = {}
+        for path in files:
             stat = path.stat()
-            size_kb = stat.st_size / 1024.0
-            size_str = (
-                f"{size_kb / 1024.0:.2f} MB" if size_kb >= 1024 else f"{size_kb:.1f} KB"
+            mod_dt = datetime.fromtimestamp(stat.st_mtime)
+            date_key = mod_dt.strftime("%Y-%m-%d")
+
+            # Check if any parent folder in relative path matches YYYY-MM-DD format
+            for part in path.relative_to(folder).parts[:-1]:
+                if len(part) == 10 and part.count("-") == 2:
+                    date_key = part
+                    break
+
+            if date_key not in date_groups:
+                date_groups[date_key] = []
+            date_groups[date_key].append((path, stat, stat.st_mtime))
+
+        # Sort dated folders in descending order (newest date first)
+        sorted_dates = sorted(date_groups.keys(), reverse=True)
+
+        if self.current_recording_date_folder is None:
+            # Table setup for Root Dated Folders
+            self.recordings_tree.configure(show="headings")
+            self.recordings_tree.heading("name", text="Dated Folder", anchor="w")
+            self.recordings_tree.column("name", width=340, anchor="w")
+            self.recordings_tree.heading("type", text="Contents", anchor="w")
+            self.recordings_tree.column("type", width=260, anchor="w")
+            self.recordings_tree.heading("size", text="Total Size", anchor="w")
+            self.recordings_tree.column("size", width=120, anchor="w")
+            self.recordings_tree.heading("modified", text="Date", anchor="w")
+            self.recordings_tree.column("modified", width=180, anchor="w")
+
+            for date_key in sorted_dates:
+                date_files = date_groups[date_key]
+                v_count = sum(1 for p, _, _ in date_files if p.suffix.lower() in (".mp4", ".avi", ".mkv", ".mov"))
+                p_count = sum(1 for p, _, _ in date_files if p.suffix.lower() in (".pdf", ".txt", ".json", ".log"))
+                img_count = sum(1 for p, _, _ in date_files if p.suffix.lower() in (".png", ".jpg", ".jpeg"))
+
+                counts = []
+                if v_count:
+                    counts.append(f"{v_count} video summary")
+                if p_count:
+                    counts.append(f"{p_count} PDF summary")
+                if img_count:
+                    counts.append(f"{img_count} snapshot")
+                if not counts:
+                    counts.append(f"{len(date_files)} files")
+
+                content_str = ", ".join(counts)
+                total_bytes = sum(st.st_size for _, st, _ in date_files)
+                size_mb = total_bytes / (1024.0 * 1024.0)
+                total_size_str = (
+                    f"{size_mb:.2f} MB" if size_mb >= 1.0 else f"{total_bytes / 1024.0:.1f} KB"
+                )
+
+                item_id = self.recordings_tree.insert(
+                    "",
+                    "end",
+                    values=(
+                        f"📁  {date_key}",
+                        content_str,
+                        total_size_str,
+                        date_key,
+                    ),
+                )
+                self._recording_folder_keys[item_id] = date_key
+        else:
+            # Table setup for Inside a Date Folder
+            date_key = self.current_recording_date_folder
+            date_files = sorted(date_groups.get(date_key, []), key=lambda x: x[2], reverse=True)
+
+            self.recordings_tree.configure(show="headings")
+            self.recordings_tree.heading("name", text="Summary / File Name", anchor="w")
+            self.recordings_tree.column("name", width=420, anchor="w")
+            self.recordings_tree.heading("type", text="Type", anchor="w")
+            self.recordings_tree.column("type", width=180, anchor="w")
+            self.recordings_tree.heading("size", text="Size", anchor="w")
+            self.recordings_tree.column("size", width=110, anchor="w")
+            self.recordings_tree.heading("modified", text="Modified", anchor="w")
+            self.recordings_tree.column("modified", width=180, anchor="w")
+
+            for path, stat, mtime in date_files:
+                file_size_kb = stat.st_size / 1024.0
+                file_size_str = (
+                    f"{file_size_kb / 1024.0:.2f} MB"
+                    if file_size_kb >= 1024
+                    else f"{file_size_kb:.1f} KB"
+                )
+                mod_str = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
+                ext = path.suffix.upper().lstrip(".") or "FILE"
+
+                if ext == "PDF":
+                    type_desc = "📕 PDF Summary Report"
+                elif ext in ("MP4", "AVI", "MKV", "MOV"):
+                    type_desc = "🎥 Video Summary"
+                elif ext in ("TXT", "LOG", "JSON"):
+                    type_desc = "📄 Text Report (opens PDF)"
+                elif ext in ("PNG", "JPG", "JPEG"):
+                    type_desc = "🖼️ Snapshot Image"
+                else:
+                    type_desc = f"📁 {ext} File"
+
+                item_id = self.recordings_tree.insert(
+                    "",
+                    "end",
+                    values=(f"{path.name}", type_desc, file_size_str, mod_str),
+                )
+                self._recording_paths[item_id] = path
+            total_size_str = (
+                f"{size_mb:.2f} MB" if size_mb >= 1.0 else f"{total_bytes / 1024.0:.1f} KB"
             )
-            mod_str = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
-            rel = str(path.relative_to(folder))
-            ext = path.suffix.upper().lstrip(".") or "FILE"
-            item_id = self.recordings_tree.insert("", "end", values=(rel, ext, size_str, mod_str))
-            self._recording_paths[item_id] = path
+
+            # Insert Dated Folder parent node
+            folder_node = self.recordings_tree.insert(
+                "",
+                "end",
+                text=f"📁  {date_key}  ({len(date_files)} file{'s' if len(date_files) > 1 else ''})",
+                values=(f"Folder {date_key}", "FOLDER", total_size_str, date_key),
+                open=True,
+            )
+
+            # Insert child file items inside the dated folder
+            for path, stat, mtime in date_files:
+                file_size_kb = stat.st_size / 1024.0
+                file_size_str = (
+                    f"{file_size_kb / 1024.0:.2f} MB"
+                    if file_size_kb >= 1024
+                    else f"{file_size_kb:.1f} KB"
+                )
+                mod_str = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
+                ext = path.suffix.upper().lstrip(".") or "FILE"
+
+                icon = (
+                    "🎥"
+                    if ext in ("MP4", "AVI", "MKV", "MOV")
+                    else ("🖼️" if ext in ("PNG", "JPG", "JPEG") else "📄")
+                )
+
+                file_item = self.recordings_tree.insert(
+                    folder_node,
+                    "end",
+                    text=f"{icon} {path.name}",
+                    values=(path.name, ext, file_size_str, mod_str),
+                )
+                self._recording_paths[file_item] = path
 
     def _refresh_analytics_page(self):
         counts = {

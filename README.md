@@ -1,4 +1,4 @@
-# CCTV Video Summary
+in recording section organise the files based on the dated folders# CCTV Video Summary
 
 ## Desktop application
 

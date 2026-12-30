@@ -7,6 +7,7 @@ from pathlib import Path
 
 import cv2
 
+from backend.summarization.pdf_generator import generate_pdf_report
 from backend.summarization.video_merger import VideoMerger
 
 
@@ -289,12 +290,22 @@ class SegmentGenerator:
             )
             merger.merge_videos(job["event_paths"], output_video)
 
-        report_path = self.output_directory / (
+        report_txt = self.output_directory / (
             f"summary_{start.strftime('%Y%m%d_%H%M%S')}.txt"
         )
-        report_path.write_text(
-            self._format_report(start, end, job["events"], job["partial"], output_video),
-            encoding="utf-8",
+        report_pdf = self.output_directory / (
+            f"summary_{start.strftime('%Y%m%d_%H%M%S')}.pdf"
+        )
+        txt_content = self._format_report(start, end, job["events"], job["partial"], output_video)
+        report_txt.write_text(txt_content, encoding="utf-8")
+
+        generate_pdf_report(
+            pdf_path=report_pdf,
+            title="Partial CCTV Interval Security Summary" if job["partial"] else "CCTV Interval Security Summary Report",
+            start_time=start.strftime("%Y-%m-%d %H:%M:%S"),
+            end_time=end.strftime("%Y-%m-%d %H:%M:%S"),
+            events=job["events"],
+            video_path=output_video,
         )
 
         for event_path in job["event_paths"]:
@@ -302,7 +313,8 @@ class SegmentGenerator:
 
         return {
             "type": "interval",
-            "report_path": str(report_path),
+            "report_path": str(report_pdf),
+            "txt_path": str(report_txt),
             "video_path": str(output_video) if output_video else None,
             "partial": job["partial"],
         }
@@ -321,23 +333,36 @@ class SegmentGenerator:
             )
             merger.merge_videos(video_paths, output_video)
 
-        report_path = self.output_directory / (
+        report_txt = self.output_directory / (
             f"daily_summary_{start.strftime('%Y%m%d_%H%M%S')}.txt"
+        )
+        report_pdf = self.output_directory / (
+            f"daily_summary_{start.strftime('%Y%m%d_%H%M%S')}.pdf"
         )
         sections = []
         for output in interval_outputs:
-            report_file = Path(output["report_path"])
+            report_file = Path(output.get("txt_path") or output["report_path"])
             if report_file.exists():
                 sections.append(report_file.read_text(encoding="utf-8"))
-        report_path.write_text(
+        report_txt.write_text(
             f"24-hour CCTV summary\nPeriod: {start:%Y-%m-%d %H:%M:%S} - "
             f"{job['end']:%Y-%m-%d %H:%M:%S}\n\n"
             + ("\n".join(sections) if sections else "No interval reports were generated.\n"),
             encoding="utf-8",
         )
+        generate_pdf_report(
+            pdf_path=report_pdf,
+            title="24-Hour CCTV Security Summary Report",
+            start_time=start.strftime("%Y-%m-%d %H:%M:%S"),
+            end_time=job["end"].strftime("%Y-%m-%d %H:%M:%S"),
+            events=[],
+            video_path=output_video,
+            sections=sections,
+        )
         return {
             "type": "daily",
-            "report_path": str(report_path),
+            "report_path": str(report_pdf),
+            "txt_path": str(report_txt),
             "video_path": str(output_video) if output_video else None,
             "interval_count": len(interval_outputs),
         }
