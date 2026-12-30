@@ -1,6 +1,7 @@
 import csv
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -1033,6 +1034,30 @@ class CCTVDesktopApp:
             fg=COLORS["text"],
             relief="flat",
             font=("Segoe UI", 9),
+            padx=14,
+            pady=6,
+            cursor="hand2",
+        ).pack(side="right", padx=(6, 0))
+        tk.Button(
+            top,
+            text="Download Both (Video & PDF)",
+            command=self._download_both_summaries,
+            bg=COLORS["cyan"],
+            fg="#071a1c",
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+            padx=14,
+            pady=6,
+            cursor="hand2",
+        ).pack(side="right", padx=(6, 0))
+        tk.Button(
+            top,
+            text="Download Selected",
+            command=self._download_selected_recording,
+            bg=COLORS["green"],
+            fg="#071a14",
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
             padx=14,
             pady=6,
             cursor="hand2",
@@ -2849,6 +2874,155 @@ class CCTVDesktopApp:
                 self._open_path_with_os(path)
             else:
                 self._open_summary_folder()
+
+    def _download_selected_recording(self):
+        selected = self.recordings_tree.selection()
+        if not selected:
+            messagebox.showinfo(
+                "Download Summary",
+                "Please select a file or folder from the list to download.",
+                parent=self.root,
+            )
+            return
+
+        item_id = selected[0]
+
+        if self.current_recording_date_folder is None:
+            date_key = self._recording_folder_keys.get(item_id)
+            if not date_key:
+                return
+
+            target_dir = filedialog.askdirectory(
+                parent=self.root,
+                title=f"Choose folder to save summaries for {date_key}",
+            )
+            if not target_dir:
+                return
+
+            target_path = Path(target_dir) / f"CCTV_Summary_{date_key}"
+            target_path.mkdir(parents=True, exist_ok=True)
+
+            folder = Path(self.summary_settings["output_directory"])
+            files = [
+                p for p in folder.rglob("*")
+                if p.is_file() and not any(part.startswith(".") for part in p.relative_to(folder).parts)
+            ]
+
+            copied_count = 0
+            for p in files:
+                stat = p.stat()
+                mod_dt = datetime.fromtimestamp(stat.st_mtime)
+                p_date = mod_dt.strftime("%Y-%m-%d")
+                for part in p.relative_to(folder).parts[:-1]:
+                    if len(part) == 10 and part.count("-") == 2:
+                        p_date = part
+                        break
+
+                if p_date == date_key:
+                    if p.suffix.lower() == ".txt":
+                        pdf_f = convert_text_summary_to_pdf(p)
+                        if pdf_f and pdf_f.exists():
+                            shutil.copy2(pdf_f, target_path / pdf_f.name)
+                            copied_count += 1
+                    shutil.copy2(p, target_path / p.name)
+                    copied_count += 1
+
+            messagebox.showinfo(
+                "Download Complete",
+                f"Successfully downloaded {copied_count} summary files (Video & Text/PDF) for {date_key} to:\n{target_path}",
+                parent=self.root,
+            )
+            self._add_event(f"Downloaded {copied_count} summaries for {date_key} to {target_path.name}.", category="info")
+
+        else:
+            path = self._recording_paths.get(item_id)
+            if not path or not path.exists():
+                messagebox.showerror("Download Error", "The selected file could not be found.", parent=self.root)
+                return
+
+            if path.suffix.lower() == ".txt":
+                pdf_f = convert_text_summary_to_pdf(path)
+                if pdf_f and pdf_f.exists():
+                    path = pdf_f
+
+            ext = path.suffix.lower()
+            filetypes = [
+                ("PDF Summary", "*.pdf") if ext == ".pdf" else (("MP4 Video", "*.mp4") if ext == ".mp4" else ("Summary File", f"*{ext}")),
+                ("All Files", "*.*"),
+            ]
+
+            save_dest = filedialog.asksaveasfilename(
+                parent=self.root,
+                title="Download Summary File",
+                initialfile=path.name,
+                defaultextension=ext,
+                filetypes=filetypes,
+            )
+            if not save_dest:
+                return
+
+            shutil.copy2(path, save_dest)
+            messagebox.showinfo(
+                "Download Complete",
+                f"Successfully downloaded:\n{Path(save_dest).name}\n\nSaved to:\n{save_dest}",
+                parent=self.root,
+            )
+            self._add_event(f"Downloaded summary file: {Path(save_dest).name}.", category="info")
+
+    def _download_both_summaries(self):
+        selected = self.recordings_tree.selection()
+        folder = Path(self.summary_settings["output_directory"])
+        if not folder.exists():
+            messagebox.showinfo("Download", "No summary output folder found.", parent=self.root)
+            return
+
+        date_key = self.current_recording_date_folder
+        if date_key is None and selected:
+            date_key = self._recording_folder_keys.get(selected[0])
+
+        title_msg = f"Choose folder to save Video and Text/PDF summaries for {date_key}" if date_key else "Choose folder to save Video and Text/PDF summaries"
+        target_dir = filedialog.askdirectory(parent=self.root, title=title_msg)
+        if not target_dir:
+            return
+
+        target_path = Path(target_dir)
+        if date_key:
+            target_path = target_path / f"CCTV_Summaries_{date_key}"
+            target_path.mkdir(parents=True, exist_ok=True)
+
+        files = [
+            p for p in folder.rglob("*")
+            if p.is_file() and not any(part.startswith(".") for part in p.relative_to(folder).parts)
+        ]
+
+        copied_count = 0
+        for p in files:
+            stat = p.stat()
+            mod_dt = datetime.fromtimestamp(stat.st_mtime)
+            p_date = mod_dt.strftime("%Y-%m-%d")
+            for part in p.relative_to(folder).parts[:-1]:
+                if len(part) == 10 and part.count("-") == 2:
+                    p_date = part
+                    break
+
+            if date_key is None or p_date == date_key:
+                if p.suffix.lower() == ".txt":
+                    pdf_f = convert_text_summary_to_pdf(p)
+                    if pdf_f and pdf_f.exists():
+                        shutil.copy2(pdf_f, target_path / pdf_f.name)
+                        copied_count += 1
+                shutil.copy2(p, target_path / p.name)
+                copied_count += 1
+
+        if copied_count:
+            messagebox.showinfo(
+                "Download Complete",
+                f"Successfully downloaded {copied_count} video and text/PDF summary files to:\n{target_path}",
+                parent=self.root,
+            )
+            self._add_event(f"Downloaded {copied_count} video & PDF summary files to {target_path.name}.", category="info")
+        else:
+            messagebox.showinfo("Download", "No summary files found to download.", parent=self.root)
 
     def _refresh_recordings_list(self):
         folder = Path(self.summary_settings["output_directory"])
