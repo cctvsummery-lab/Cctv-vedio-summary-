@@ -1,4 +1,7 @@
 import re
+import json
+from xml.sax.saxutils import escape
+from backend.summarization.playback import playback_url
 from datetime import datetime
 from pathlib import Path
 
@@ -34,24 +37,16 @@ def generate_pdf_report(
     sections = sections or []
 
     if not HAS_REPORTLAB:
-        # Fallback to text file if ReportLab is missing
-        txt_path = pdf_path.with_suffix(".txt")
-        lines = [title, f"Period: {start_time} - {end_time}", f"Events recorded: {len(events)}"]
-        if video_path:
-            lines.append(f"Event Video: {video_path}")
-        if events:
-            lines.extend(["", "Event timeline:"])
-            for ev in events:
-                lines.append(f"- {ev.get('timestamp', '')} {ev.get('description', '')}")
-        txt_path.write_text("\n".join(lines), encoding="utf-8")
-        return txt_path
+        raise RuntimeError("Install reportlab to generate PDF summaries.")
 
     doc = SimpleDocTemplate(
         str(pdf_path),
         pagesize=letter,
         leftMargin=36,
         rightMargin=36,
-        topMargin=36,
+        topMargin=66,
+        title=title,
+        subject=json.dumps({"vision_cues": [event for event in events if "seek" in event]}),
         bottomMargin=36,
     )
 
@@ -108,34 +103,24 @@ def generate_pdf_report(
 
     story = []
 
-    # Brand Title
-    story.append(
-        Paragraph(
-            "VISION CCTV AI MONITOR",
-            ParagraphStyle(
-                "Brand",
-                fontName="Helvetica-Bold",
-                fontSize=10,
-                textColor=colors.HexColor("#3b82f6"),
-            ),
-        )
-    )
-    story.append(Spacer(1, 2))
-    story.append(Paragraph(title, header_style))
-    story.append(
-        Paragraph(
-            f"Generated at: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-            sub_style,
-        )
-    )
-    story.append(
-        HRFlowable(
-            width="100%",
-            thickness=1.5,
-            color=colors.HexColor("#3b82f6"),
-            spaceAfter=12,
-        )
-    )
+    def page_chrome(canvas, document):
+        canvas.saveState()
+        canvas.setFillColor(colors.HexColor("#10233b"))
+        canvas.rect(0, 744, 612, 48, fill=1, stroke=0)
+        canvas.setFillColor(colors.HexColor("#52e2c3"))
+        canvas.rect(36, 760, 4, 16, fill=1, stroke=0)
+        canvas.setFillColor(colors.white)
+        canvas.setFont("Helvetica-Bold", 11)
+        canvas.drawString(49, 764, "VISION   /   CCTV")
+        canvas.setFont("Helvetica", 9)
+        canvas.drawRightString(576, 764, "SECURITY REPORT     /     " + start_time[:10])
+        canvas.setFillColor(colors.HexColor("#536981"))
+        canvas.drawString(36, 20, "VISION CCTV     /     Generated " + datetime.now().strftime("%Y-%m-%d %H:%M"))
+        canvas.drawRightString(576, 20, f"Page {document.page}")
+        canvas.restoreState()
+
+    story.append(Paragraph(escape(title), header_style))
+    story.append(Spacer(1, 12))
 
     # Metadata Table
     period_str = f"{start_time}  to  {end_time}"
@@ -151,7 +136,7 @@ def generate_pdf_report(
         ],
         [
             Paragraph("Associated Video:", meta_label_style),
-            Paragraph(video_name, meta_val_style),
+            Paragraph(escape(video_name), meta_val_style),
         ],
     ]
     meta_table = Table(meta_data, colWidths=[130, 410])
@@ -166,6 +151,11 @@ def generate_pdf_report(
     )
     story.append(meta_table)
     story.append(Spacer(1, 14))
+
+    if any("seek" in event for event in events):
+        story.append(Paragraph(
+            "Click a blue timestamp to play the clip in Vision CCTV. Keep the desktop app open. "
+            "Playback includes up to five seconds of context.", sub_style))
 
     # Event Timeline Table
     story.append(
@@ -189,6 +179,7 @@ def generate_pdf_report(
                 Paragraph("Description & Details", table_header_style),
             ]
         ]
+        cue_index = 0
         for ev in events:
             ts = ev.get("timestamp", "")
             desc = ev.get("description", "")
@@ -206,13 +197,18 @@ def generate_pdf_report(
             elif "motion" in desc_lower:
                 cat_name = "MOTION DETECTED"
 
+            stamp = escape(ts)
+            if video_path and "seek" in ev:
+                url = playback_url(Path(video_path).stem, cue_index)
+                cue_index += 1
+                stamp = f'<link href="{url}" color="#075bbc"><u><b>{stamp}</b></u></link>'
             table_rows.append([
-                Paragraph(ts, cell_style),
+                Paragraph(stamp, cell_style),
                 Paragraph(cat_name, cell_bold_style),
-                Paragraph(desc, cell_style),
+                Paragraph(escape(desc), cell_style),
             ])
 
-        event_table = Table(table_rows, colWidths=[110, 130, 300])
+        event_table = Table(table_rows, repeatRows=1, colWidths=[118, 123, 299])
         event_table.setStyle(
             TableStyle([
                 ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0d1522")),
@@ -238,7 +234,7 @@ def generate_pdf_report(
                     ),
                 )
             )
-            clean_sec = sec_text.replace("\n", "<br/>")
+            clean_sec = escape(sec_text).replace("\n", "<br/>")
             story.append(Paragraph(clean_sec, cell_style))
             story.append(Spacer(1, 6))
     else:
@@ -249,7 +245,7 @@ def generate_pdf_report(
             )
         )
 
-    doc.build(story)
+    doc.build(story, onFirstPage=page_chrome, onLaterPages=page_chrome)
     return pdf_path
 
 

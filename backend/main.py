@@ -1,10 +1,14 @@
 
+import time
+from pathlib import Path
+
 import cv2
 import json
 import os
 import numpy as np
 
 from backend.camera.stream import CameraStream
+from backend.summarization.segment_generator import SegmentGenerator
 from backend.detection.yolo_detector import ObjectDetector
 from backend.analysis.motion_detection import MotionDetector
 from backend.analysis.event_detection import EventDetector, RESTRICTED_CLASSES
@@ -41,134 +45,152 @@ if camera.connect():
 
     print("LIVE CCTV MONITORING STARTED")
 
-    while True:
+    recorder = SegmentGenerator(Path.home() / "Videos" / "CCTV Summaries", on_result=print)
+    recorder.start()
+    try:
+        while True:
 
-        frame, timestamp = camera.read_frame()
+            frame, timestamp = camera.read_frame()
+            captured_at = time.monotonic()
 
-        if frame is None:
-            print("Frame capture failed!")
-            break
+            if frame is None:
+                print("Frame capture failed!")
+                break
 
-        # Object detection and tracking
-        annotated_frame, results = detector.track_objects(frame)
+            # Object detection and tracking
+            annotated_frame, results = detector.track_objects(frame)
 
-        # Motion detection
-        mask, percentage, is_motion = motion_detector.detect_motion(frame)
+            # Motion detection
+            mask, percentage, is_motion = motion_detector.detect_motion(frame)
 
-        # General event detection
-        events = event_detector.detect_events(
-            results, percentage, is_motion
-        )
+            # General event detection
+            events = event_detector.detect_events(
+                results, percentage, is_motion
+            )
 
-        for event in events:
-            print("\nNEW EVENT:")
-            print(event)
+            for event in events:
+                print("\nNEW EVENT:")
+                print(event)
 
-        # Unauthorized entry detection (person and animal)
-        active_intrusions, unauthorized_events = (
-            event_detector.detect_unauthorized_entry(
+            # Unauthorized entry detection (person and animal)
+            active_intrusions, unauthorized_events = (
+                event_detector.detect_unauthorized_entry(
+                    results,
+                    zones,
+                    include_animals=True,
+                    return_active=True,
+                    confirm_frames=3,
+                    zone_type_cooldown=10.0,
+                )
+            )
+
+            for event in unauthorized_events:
+                print("\nUNAUTHORIZED ENTRY EVENT:")
+                print(event)
+
+            # Accident detection
+            active_accidents, accident_events = accident_detector.update(
                 results,
-                zones,
-                include_animals=True,
-                return_active=True,
-                confirm_frames=3,
-                zone_type_cooldown=10.0,
-            )
-        )
-
-        for event in unauthorized_events:
-            print("\nUNAUTHORIZED ENTRY EVENT:")
-            print(event)
-
-        # Accident detection
-        active_accidents, accident_events = accident_detector.update(
-            results,
-            motion_percentage=percentage,
-            frame_shape=frame.shape,
-        )
-
-        for event in accident_events:
-            print("\nACCIDENT EVENT:")
-            print(event)
-
-        # Group forming detection
-        active_groups, group_events = group_detector.update(results)
-
-        for event in group_events:
-            print("\nGROUP FORMING EVENT:")
-            print(event)
-            group_db.save_group_event(event)
-
-        # Draw restricted zones
-        for zone in zones:
-
-            polygon = np.array(
-                zone["points"], dtype=np.int32
+                motion_percentage=percentage,
+                frame_shape=frame.shape,
             )
 
-            cv2.polylines(
+            for event in accident_events:
+                print("\nACCIDENT EVENT:")
+                print(event)
+
+            # Group forming detection
+            active_groups, group_events = group_detector.update(results)
+
+            for event in group_events:
+                print("\nGROUP FORMING EVENT:")
+                print(event)
+                group_db.save_group_event(event)
+
+            # Draw restricted zones
+            for zone in zones:
+
+                polygon = np.array(
+                    zone["points"], dtype=np.int32
+                )
+
+                cv2.polylines(
+                    annotated_frame,
+                    [polygon],
+                    True,
+                    (0, 255, 255),
+                    2
+                )
+
+                cv2.putText(
+                    annotated_frame,
+                    zone["name"],
+                    tuple(polygon[0]),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (0, 255, 255),
+                    2
+                )
+
+            # Highlight unauthorized persons and animals
+            event_detector.draw_unauthorized_intrusions(
                 annotated_frame,
-                [polygon],
-                True,
-                (0, 255, 255),
+                active_intrusions,
+            )
+
+            # Highlight detected accidents
+            accident_detector.draw_accidents(
+                annotated_frame,
+                active_accidents,
+            )
+
+            # Draw detected groups
+            group_detector.draw_groups(annotated_frame, active_groups)
+
+            # Display timestamp and motion status
+            status = "MOTION" if is_motion else "NO MOTION"
+
+            cv2.putText(
+                annotated_frame,
+                timestamp.strftime("%Y-%m-%d %H:%M:%S"),
+                (10, 30),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (0, 255, 0),
                 2
             )
 
             cv2.putText(
                 annotated_frame,
-                zone["name"],
-                tuple(polygon[0]),
+                f"{status}: {percentage:.2f}%",
+                (10, 60),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
+                0.7,
                 (0, 255, 255),
                 2
             )
 
-        # Highlight unauthorized persons and animals
-        event_detector.draw_unauthorized_intrusions(
-            annotated_frame,
-            active_intrusions,
-        )
+            alerts = [
+                f"Unauthorized {event['class_name']} entered {event['zone']}"
+                for event in unauthorized_events
+            ]
+            alerts.extend(
+                f"ACCIDENT ({event['severity']}): {event['accident_type']}"
+                for event in accident_events
+            )
+            alerts.extend(
+                f"Group forming: {event['person_count']} people for {event['duration']:.1f}s"
+                for event in group_events
+            )
+            recorder.process_frame(annotated_frame, is_motion, timestamp, alerts, captured_at)
 
-        # Highlight detected accidents
-        accident_detector.draw_accidents(
-            annotated_frame,
-            active_accidents,
-        )
+            # Display windows
+            cv2.imshow("CCTV AI Monitoring", annotated_frame)
+            cv2.imshow("Motion Detection", mask)
 
-        # Draw detected groups
-        group_detector.draw_groups(annotated_frame, active_groups)
-
-        # Display timestamp and motion status
-        status = "MOTION" if is_motion else "NO MOTION"
-
-        cv2.putText(
-            annotated_frame,
-            timestamp.strftime("%Y-%m-%d %H:%M:%S"),
-            (10, 30),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
-            (0, 255, 0),
-            2
-        )
-
-        cv2.putText(
-            annotated_frame,
-            f"{status}: {percentage:.2f}%",
-            (10, 60),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
-            (0, 255, 255),
-            2
-        )
-
-        # Display windows
-        cv2.imshow("CCTV AI Monitoring", annotated_frame)
-        cv2.imshow("Motion Detection", mask)
-
-        if cv2.waitKey(1) & 0xFF == ord("q"):
-            break
-
-
-camera.release()
-cv2.destroyAllWindows()
+            if cv2.waitKey(1) & 0xFF == ord("q"):
+                break
+    finally:
+        camera.release()
+        cv2.destroyAllWindows()
+        recorder.close(wait=True)

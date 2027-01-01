@@ -1,4 +1,5 @@
 import csv
+import queue
 import json
 import os
 import shutil
@@ -8,6 +9,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -26,10 +28,13 @@ from backend.analysis.group_detection import GroupDetector
 from backend.analysis.illegal_parking import IllegalParkingDetector
 from backend.analysis.motion_detection import MotionDetector
 from backend.camera.stream import CameraStream
+from backend.camera.pipeline import LiveReader, RecordingQueue
 from backend.detection.yolo_detector import ObjectDetector
 from backend.storage.database import GroupDatabase
-from backend.summarization.pdf_generator import convert_text_summary_to_pdf, generate_pdf_report
 from backend.summarization.segment_generator import SegmentGenerator
+from backend.summarization.playback import start_listener
+from backend.summary_player import SummaryPlayer
+from backend.glass import GlassButton, glass_panel, standby
 
 try:
     import winsound
@@ -38,26 +43,26 @@ except ImportError:
 
 
 COLORS = {
-    "bg": "#070c14",
-    "panel": "#0d1522",
-    "panel_light": "#131e30",
-    "panel_hover": "#1a2840",
-    "panel_active": "#1e3252",
-    "border": "#24344d",
-    "border_strong": "#334b6e",
-    "text": "#eef3f8",
-    "text_soft": "#c2cedd",
-    "muted": "#8396ad",
-    "accent": "#3b82f6",
-    "accent_hover": "#5596ff",
-    "green": "#10b981",
-    "green_bg": "#0d2a24",
-    "red": "#ef4444",
-    "red_bg": "#2e1217",
+    "bg": "#080f20",
+    "panel": "#111f36",
+    "panel_light": "#182c47",
+    "panel_hover": "#203956",
+    "panel_active": "#25476a",
+    "border": "#385273",
+    "border_strong": "#486587",
+    "text": "#f4f8ff",
+    "text_soft": "#d3e4fa",
+    "muted": "#a9bfd9",
+    "accent": "#285dd1",
+    "accent_hover": "#4486f3",
+    "green": "#55dfc0",
+    "green_bg": "#103e40",
+    "red": "#f05970",
+    "red_bg": "#411f35",
     "yellow": "#f59e0b",
     "yellow_bg": "#2d220e",
     "orange": "#fb923c",
-    "cyan": "#06b6d4",
+    "cyan": "#75dcff",
     "purple": "#c084fc",
     "magenta": "#e879f9",
 }
@@ -197,13 +202,17 @@ class CCTVDesktopApp:
             "groups": True,
             "motion": True,
         }
-        self.detection_state_labels = {}
+        self.detection_state_labels = {key: StatusItem(key) for key in self.enabled_features}
         self.detection_rows = {}
 
         # Database
         self.group_database = None
         self.group_database_error = None
         self.summary_recorder = None
+        self._capture_thread = None
+        self._summary_results = queue.SimpleQueue()
+        self._pending_preview = deque(maxlen=1)
+        self._live_reader = None
 
         # Zones
         self.no_parking_zones, self.zone_load_error = self._load_normalized_zones(
@@ -212,7 +221,7 @@ class CCTVDesktopApp:
         self.restricted_zones, self.restricted_load_error = self._load_normalized_zones(
             self.restricted_zone_path, "Restricted Zone"
         )
-        self.zone_mode = tk.StringVar(value="parking")  # "parking" | "restricted"
+        self.zone_mode = "parking"  # "parking" | "restricted"
         self.zone_points = []
         self.drawing_zone = False
         self.zones_lock = threading.Lock()
@@ -228,6 +237,8 @@ class CCTVDesktopApp:
         self.frame_size = None
         self.displayed_frame_size = None
         self.displayed_frame_offset = (0, 0)
+        self.preview_crop = (0, 0, 1, 1)
+        self.fill_preview = True
         self.latest_annotated_frame = None
         self.latest_frame_lock = threading.Lock()
 
@@ -247,6 +258,18 @@ class CCTVDesktopApp:
         # Recordings navigation state
         self.current_recording_date_folder = None
         self._recording_folder_keys = {}
+        self._selected_recording_folder = None
+        self._selected_recording_path = None
+        self._recording_file_filter = "all"
+        self._folder_cards = {}
+        self._file_cards = {}
+        self._folder_grid_cols = 0
+        self._big_folder_icon = None
+        self._file_type_icons = {}
+        self._analytics_filter = "all"
+        self._analytics_donut_photo = None
+        self._analytics_counts = {}
+        self._analytics_events = []
 
         # Build UI
         self._configure_ttk_styles()
@@ -288,7 +311,18 @@ class CCTVDesktopApp:
                 ),
             )
 
+        self._player = None
+        self._play_requests = queue.SimpleQueue()
+        self._listener = None
+        try:
+            self._listener = start_listener(
+                lambda: self.summary_settings["output_directory"], self._play_requests
+            )
+            self.root.after(75, self._handle_play_requests)
+        except OSError as exc:
+            self._add_event(f"PDF playback links unavailable: {exc}", category="error")
         self.root.after(120, self._draw_placeholder)
+        self.root.after(30, self._show_latest_preview)
         self.root.after(1000, self._tick_clock)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -302,6 +336,9 @@ class CCTVDesktopApp:
             style.theme_use("clam")
         except tk.TclError:
             pass
+        style.configure("Glass.Vertical.TScrollbar", background=COLORS["border_strong"],
+                        troughcolor=COLORS["panel_light"], borderwidth=0,
+                        arrowcolor=COLORS["muted"], arrowsize=11)
         style.configure(
             "CCTV.Treeview",
             background=COLORS["panel_light"],
@@ -359,6 +396,7 @@ class CCTVDesktopApp:
 
     def _load_summary_settings(self):
         settings = {
+            "interval_minutes": 10,
             "interval_hours": 1,
             "daily_merge_enabled": True,
             "output_directory": str(Path.home() / "Videos" / "CCTV Summaries"),
@@ -379,22 +417,10 @@ class CCTVDesktopApp:
             if not isinstance(saved, dict):
                 raise ValueError("settings data must be an object")
 
-            interval_hours = saved.get("interval_hours", 1)
-            daily_merge_enabled = saved.get("daily_merge_enabled", True)
             output_directory = saved.get("output_directory", settings["output_directory"])
-            if (
-                not isinstance(interval_hours, int)
-                or isinstance(interval_hours, bool)
-                or not 1 <= interval_hours <= 24
-            ):
-                raise ValueError("summary interval must be between 1 and 24 hours")
-            if not isinstance(daily_merge_enabled, bool):
-                raise ValueError("daily_merge_enabled must be true or false")
             if not isinstance(output_directory, str) or not output_directory.strip():
                 raise ValueError("summary output folder cannot be empty")
 
-            settings["interval_hours"] = interval_hours
-            settings["daily_merge_enabled"] = daily_merge_enabled
             settings["output_directory"] = output_directory.strip()
 
             dwell = saved.get("parking_dwell_seconds", 15)
@@ -412,6 +438,14 @@ class CCTVDesktopApp:
             sens = saved.get("accident_sensitivity", 1.0)
             if isinstance(sens, (int, float)) and not isinstance(sens, bool) and 0.5 <= sens <= 2.0:
                 settings["accident_sensitivity"] = float(sens)
+
+            interval_mins = saved.get("interval_minutes", settings["interval_minutes"])
+            if (
+                isinstance(interval_mins, int)
+                and not isinstance(interval_mins, bool)
+                and 1 <= interval_mins <= 1440
+            ):
+                settings["interval_minutes"] = interval_mins
 
             for key in ("detect_animals", "sound_alerts", "loop_video"):
                 if isinstance(saved.get(key), bool):
@@ -444,6 +478,9 @@ class CCTVDesktopApp:
         self.live_page.grid_columnconfigure(0, weight=1)
         self.live_page.grid_columnconfigure(1, weight=0)
 
+        self.camera_expanded = False
+        self._preview_frame = None
+        self.root.bind("<Escape>", self._restore_camera)
         self._build_video_panel(self.live_page)
         self._build_inspector(self.live_page)
         self._build_full_width_zones_bar(self.live_page)
@@ -460,9 +497,9 @@ class CCTVDesktopApp:
         self._build_status_bar()
 
     def _build_header(self):
-        header = tk.Frame(self.root, bg=COLORS["panel"], height=60)
+        header = tk.Frame(self.root, bg=COLORS["panel"], height=54)
         header.grid(row=0, column=0, sticky="ew")
-        header.grid_propagate(False)
+        header.pack_propagate(False)
 
         # Subtle bottom border
         tk.Frame(self.root, bg=COLORS["border"], height=1).place(
@@ -497,7 +534,7 @@ class CCTVDesktopApp:
 
         # Navigation tabs
         nav = tk.Frame(header, bg=COLORS["panel"])
-        nav.pack(side="left", padx=48, fill="y")
+        nav.pack(side="left", padx=20)
         self.nav_buttons = {}
         for name in ("Live", "Recordings", "Analytics", "Settings"):
             cmd = (
@@ -505,21 +542,21 @@ class CCTVDesktopApp:
                 if name == "Settings"
                 else lambda n=name: self._switch_tab(n)
             )
-            btn = tk.Button(
+            btn = GlassButton(
                 nav,
                 text=name,
                 command=cmd,
-                bg=COLORS["panel"],
+                bg=COLORS["accent"] if name == "Live" else COLORS["panel"],
                 fg=COLORS["text"] if name == "Live" else COLORS["muted"],
                 activebackground=COLORS["panel_hover"],
                 activeforeground=COLORS["text"],
                 relief="flat",
                 bd=0,
-                padx=18,
+                padx=13,
                 font=("Segoe UI", 9, "bold" if name == "Live" else "normal"),
                 cursor="hand2",
             )
-            btn.pack(side="left", fill="y")
+            btn.pack(side="left", padx=3)
             self.nav_buttons[name] = btn
 
         # Right status pill
@@ -555,7 +592,7 @@ class CCTVDesktopApp:
             active = tab_name == name
             btn.configure(
                 fg=COLORS["text"] if active else COLORS["muted"],
-                bg=COLORS["panel_light"] if active else COLORS["panel"],
+                bg=COLORS["accent"] if active else COLORS["panel"],
                 font=("Segoe UI", 9, "bold" if active else "normal"),
             )
         if name == "Live":
@@ -567,34 +604,25 @@ class CCTVDesktopApp:
             self._refresh_analytics_page()
             self.analytics_page.tkraise()
 
-    def _section_title(self, parent, text, pady=(12, 4)):
+    def _section_title(self, parent, text, pady=(7, 4)):
         tk.Label(
             parent,
             text=text,
             bg=COLORS["panel"],
             fg=COLORS["muted"],
-            font=("Segoe UI", 7, "bold"),
+            font=("Segoe UI", 8, "bold"),
             anchor="w",
         ).pack(fill="x", padx=12, pady=pady)
 
-    def _make_card(self, parent, padx=12, pady=(0, 8)):
-        card = tk.Frame(
-            parent,
-            bg=COLORS["panel_light"],
-            highlightthickness=1,
-            highlightbackground=COLORS["border"],
-        )
-        card.pack(fill="x", padx=padx, pady=pady)
+    def _make_card(self, parent, padx=12, pady=(0, 5)):
+        shell, card = glass_panel(parent, COLORS["panel_light"], padding=5, radius=12)
+        shell.pack(fill="x", padx=padx, pady=pady)
         return card
 
     def _build_full_width_zones_bar(self, parent):
-        bar = tk.Frame(
-            parent,
-            bg=COLORS["panel"],
-            highlightthickness=1,
-            highlightbackground=COLORS["border"],
-        )
-        bar.grid(row=1, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 10))
+        shell, bar = glass_panel(parent, COLORS["panel"], padding=8)
+        self.zone_panel = shell
+        shell.grid(row=1, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 6))
 
         # Title & Mode selection (Left side)
         left_sec = tk.Frame(bar, bg=COLORS["panel"])
@@ -605,7 +633,7 @@ class CCTVDesktopApp:
             text="ZONE CONFIGURATION",
             bg=COLORS["panel"],
             fg=COLORS["muted"],
-            font=("Segoe UI", 7, "bold"),
+            font=("Segoe UI", 8, "bold"),
         ).pack(anchor="w", pady=(0, 4))
 
         mode_row = tk.Frame(left_sec, bg=COLORS["panel"])
@@ -615,7 +643,7 @@ class CCTVDesktopApp:
             ("parking", "No-Parking", COLORS["orange"]),
             ("restricted", "Restricted", COLORS["red"]),
         ):
-            b = tk.Button(
+            b = GlassButton(
                 mode_row,
                 text=text,
                 command=lambda m=mode_key: self._set_zone_mode(m),
@@ -667,7 +695,7 @@ class CCTVDesktopApp:
             ("Clear all", self._clear_mode_zones, COLORS["red_bg"], COLORS["red"]),
         )
         for text, command, bg_col, fg_col in zone_actions:
-            btn = tk.Button(
+            btn = GlassButton(
                 actions,
                 text=text,
                 command=command,
@@ -685,23 +713,19 @@ class CCTVDesktopApp:
 
     def _build_video_panel(self, parent):
         center = tk.Frame(parent, bg=COLORS["bg"])
-        center.grid(row=0, column=0, sticky="nsew", padx=(10, 5), pady=10)
+        self.camera_panel = center
+        center.grid(row=0, column=0, sticky="nsew", padx=(8, 4), pady=6)
         center.grid_rowconfigure(0, weight=1)
         center.grid_columnconfigure(0, weight=1)
 
-        feed = tk.Frame(
-            center,
-            bg=COLORS["panel"],
-            highlightthickness=2,
-            highlightbackground=COLORS["accent"],
-        )
-        feed.grid(row=0, column=0, sticky="nsew")
+        shell, feed = glass_panel(center, COLORS["panel"], padding=6)
+        shell.grid(row=0, column=0, sticky="nsew")
+        feed.pack_propagate(False)
 
-        header = tk.Frame(feed, bg=COLORS["panel"], height=52)
+        header = tk.Frame(feed, bg=COLORS["panel"], height=40)
         header.pack(fill="x")
         header.pack_propagate(False)
         identity = tk.Frame(header, bg=COLORS["panel"])
-        identity.pack(side="left", padx=16, pady=8)
         self.feed_title_label = tk.Label(
             identity,
             text="CAMERA 01",
@@ -710,7 +734,7 @@ class CCTVDesktopApp:
             font=("Segoe UI", 10, "bold"),
             anchor="w",
         )
-        self.feed_title_label.pack(anchor="w")
+        self.feed_title_label.pack(side="left")
         self.feed_subtitle_label = tk.Label(
             identity,
             text="Webcam 0 (Default)  •  AI Monitoring",
@@ -719,7 +743,7 @@ class CCTVDesktopApp:
             font=("Segoe UI", 7),
             anchor="w",
         )
-        self.feed_subtitle_label.pack(anchor="w")
+        self.feed_subtitle_label.pack(side="left", padx=12)
 
         self.live_label = tk.Label(
             header,
@@ -730,12 +754,27 @@ class CCTVDesktopApp:
             padx=12,
             pady=4,
         )
-        self.live_label.pack(side="right", padx=14)
+        self.expand_camera = GlassButton(
+            header, text="Expand view", font=("Segoe UI", 9, "bold"),
+            bg=COLORS["panel_hover"], fg=COLORS["text"], activeforeground="white",
+            cursor="hand2", pady=4, padx=12, command=self._toggle_camera_view,
+        )
+        self.expand_camera.pack(side="right", padx=(6, 10))
+        self.preview_mode = GlassButton(
+            header, text="Show full frame", font=("Segoe UI", 9, "bold"),
+            bg=COLORS["panel_hover"], fg=COLORS["text"], activeforeground="white",
+            cursor="hand2", pady=4, padx=10, command=self._toggle_preview_mode,
+        )
+        self.preview_mode.pack(side="right", padx=4)
+        self.live_label.pack(side="right", padx=4)
+        # Reserve the controls before allocating space for long source names.
+        identity.pack(side="left", padx=12, pady=2, fill="x", expand=True)
 
         # Video container (Hero View - camera stands out front and center)
         video_container = tk.Frame(feed, bg="#000000")
-        video_container.pack(fill="both", expand=True, padx=2, pady=2)
-        self.video_label = tk.Label(video_container, bg="#000000", bd=0)
+        video_container.pack_propagate(False)
+        self.video_label = tk.Label(video_container, bg="#000000", bd=0, anchor="center",
+                                    padx=0, pady=0, highlightthickness=0)
         self.video_label.pack(fill="both", expand=True)
         self.video_label.bind("<Button-1>", self._add_zone_point)
         self.video_label.bind("<Configure>", self._on_video_resize)
@@ -752,21 +791,22 @@ class CCTVDesktopApp:
             padx=14,
         )
         self.alert_banner_label.pack(side="left", fill="x", expand=True)
-        tk.Button(
+        GlassButton(
             self.alert_banner,
             text="Dismiss",
             command=self._hide_alert_banner,
             bg=COLORS["red_bg"],
             fg=COLORS["text_soft"],
             relief="flat",
-            font=("Segoe UI", 7, "bold"),
+            font=("Segoe UI", 8, "bold"),
             padx=10,
             cursor="hand2",
         ).pack(side="right")
 
-        footer = tk.Frame(feed, bg=COLORS["panel"], height=40)
-        footer.pack(fill="x")
+        footer = tk.Frame(feed, bg=COLORS["panel"], height=26)
+        footer.pack(side="bottom", fill="x")
         footer.pack_propagate(False)
+        video_container.pack(fill="both", expand=True, padx=2, pady=2)
         self.video_footer = footer
         self.feed_status = tk.Label(
             footer,
@@ -797,14 +837,17 @@ class CCTVDesktopApp:
         self.session_elapsed_label.pack(side="right")
 
     def _build_inspector(self, parent):
-        inspector = tk.Frame(parent, bg=COLORS["panel"], width=308)
-        inspector.grid(row=0, column=1, sticky="ns", padx=(5, 10), pady=10)
-        inspector.grid_propagate(False)
+        shell, inspector = glass_panel(parent, COLORS["panel"], padding=8)
+        self.inspector_panel = shell
+        shell.grid(row=0, column=1, sticky="ns", padx=(4, 8), pady=6)
+        inspector.configure(width=310)
+        inspector.pack_propagate(False)
+        parent.bind("<Configure>", lambda e: inspector.configure(width=max(302, min(364, e.width//4))))
 
         self.kpi_labels = {}
 
         # --- VIDEO SOURCE ---
-        self._section_title(inspector, "VIDEO SOURCE", pady=(12, 4))
+        self._section_title(inspector, "VIDEO SOURCE", pady=(7, 4))
         sources = self._make_card(inspector)
 
         selected = tk.Frame(sources, bg=COLORS["panel_hover"], height=48)
@@ -848,7 +891,7 @@ class CCTVDesktopApp:
             ("Video file", self._select_video_file),
             ("RTSP URL", self._select_rtsp_source),
         ):
-            tk.Button(
+            GlassButton(
                 src_btns,
                 text=text,
                 command=cmd,
@@ -857,7 +900,7 @@ class CCTVDesktopApp:
                 activebackground=COLORS["border_strong"],
                 activeforeground="white",
                 relief="flat",
-                font=("Segoe UI", 7, "bold"),
+                font=("Segoe UI", 8, "bold"),
                 pady=5,
                 cursor="hand2",
             ).pack(side="left", expand=True, fill="x", padx=2)
@@ -866,7 +909,7 @@ class CCTVDesktopApp:
         self._section_title(inspector, "LIVE CONTROLS")
         controls = self._make_card(inspector)
 
-        self.start_button = tk.Button(
+        self.start_button = GlassButton(
             controls,
             text="▶  Start live view",
             command=self._toggle_camera,
@@ -876,14 +919,14 @@ class CCTVDesktopApp:
             activeforeground="white",
             relief="flat",
             font=("Segoe UI", 9, "bold"),
-            pady=9,
+            pady=8,
             cursor="hand2",
         )
         self.start_button.pack(fill="x", padx=8, pady=(8, 6))
 
         btn_row = tk.Frame(controls, bg=COLORS["panel_light"])
-        btn_row.pack(fill="x", padx=8, pady=(0, 8))
-        self.pause_button = tk.Button(
+        btn_row.pack(fill="x", padx=8, pady=(0, 5))
+        self.pause_button = GlassButton(
             btn_row,
             text="Pause",
             command=self._toggle_pause,
@@ -897,7 +940,7 @@ class CCTVDesktopApp:
             cursor="hand2",
         )
         self.pause_button.pack(side="left", expand=True, fill="x", padx=(0, 2))
-        tk.Button(
+        GlassButton(
             btn_row,
             text="Snapshot",
             command=self._save_snapshot,
@@ -913,15 +956,15 @@ class CCTVDesktopApp:
 
         # --- EVENT LOG ---
         log_hdr = tk.Frame(inspector, bg=COLORS["panel"])
-        log_hdr.pack(fill="x", padx=12, pady=(12, 4))
+        log_hdr.pack(fill="x", padx=12, pady=(7, 4))
         tk.Label(
             log_hdr,
             text="RECENT EVENTS",
             bg=COLORS["panel"],
             fg=COLORS["muted"],
-            font=("Segoe UI", 7, "bold"),
+            font=("Segoe UI", 8, "bold"),
         ).pack(side="left")
-        tk.Button(
+        GlassButton(
             log_hdr,
             text="Clear",
             command=self._clear_event_log,
@@ -931,14 +974,14 @@ class CCTVDesktopApp:
             font=("Segoe UI", 7),
             cursor="hand2",
         ).pack(side="right")
-        tk.Button(
+        GlassButton(
             log_hdr,
             text="CSV",
             command=self._export_events_csv,
             bg=COLORS["panel"],
-            fg=COLORS["accent"],
+            fg=COLORS["cyan"],
             relief="flat",
-            font=("Segoe UI", 7, "bold"),
+            font=("Segoe UI", 8, "bold"),
             cursor="hand2",
         ).pack(side="right", padx=(0, 4))
 
@@ -953,14 +996,14 @@ class CCTVDesktopApp:
             ("zones", "Zone"),
             ("groups", "Group"),
         ):
-            fb = tk.Button(
+            fb = GlassButton(
                 filter_row,
                 text=f_lbl,
                 command=lambda fk=f_key: self._set_event_filter(fk),
                 bg=COLORS["accent"] if f_key == "all" else COLORS["panel_light"],
                 fg="white" if f_key == "all" else COLORS["muted"],
                 relief="flat",
-                font=("Segoe UI", 7, "bold"),
+                font=("Segoe UI", 8, "bold"),
                 pady=3,
                 cursor="hand2",
             )
@@ -980,15 +1023,23 @@ class CCTVDesktopApp:
             fg=COLORS["text"],
             relief="flat",
             font=("Consolas", 8),
-            padx=8,
+            width=1, height=1, spacing3=5,
+            padx=9,
             pady=8,
             wrap="word",
             insertbackground=COLORS["text"],
         )
-        ev_scroll = tk.Scrollbar(event_card, command=self.event_list.yview, width=8)
-        self.event_list.configure(yscrollcommand=ev_scroll.set)
-        ev_scroll.pack(side="right", fill="y")
+        ev_scroll = ttk.Scrollbar(event_card, command=self.event_list.yview, style="Glass.Vertical.TScrollbar")
         self.event_list.pack(side="left", fill="both", expand=True)
+
+        def scroll_events(first, last):
+            ev_scroll.set(first, last)
+            if float(first) <= 0 and float(last) >= 1:
+                ev_scroll.pack_forget()
+            elif not ev_scroll.winfo_manager():
+                ev_scroll.pack(side="right", fill="y", before=self.event_list)
+
+        self.event_list.configure(yscrollcommand=scroll_events)
 
         self.event_list.tag_configure("time", foreground=COLORS["muted"])
         self.event_list.tag_configure("msg", foreground=COLORS["text_soft"])
@@ -1001,21 +1052,21 @@ class CCTVDesktopApp:
 
     def _build_recordings_page(self, parent):
         container = tk.Frame(parent, bg=COLORS["bg"])
-        container.pack(fill="both", expand=True, padx=24, pady=20)
+        container.pack(fill="both", expand=True, padx=16, pady=12)
 
         top = tk.Frame(container, bg=COLORS["bg"])
         top.pack(fill="x", pady=(0, 14))
         tk.Label(
             top,
-            text="Recordings & Summary Reports",
+            text="Recordings",
             bg=COLORS["bg"],
             fg=COLORS["text"],
             font=("Segoe UI", 16, "bold"),
         ).pack(side="left")
 
-        self.recordings_back_btn = tk.Button(
+        self.recordings_back_btn = GlassButton(
             top,
-            text="← Back to Folders",
+            text="Back to folders",
             command=self._nav_back_to_date_folders,
             bg=COLORS["panel_hover"],
             fg=COLORS["text"],
@@ -1026,7 +1077,7 @@ class CCTVDesktopApp:
             cursor="hand2",
         )
 
-        tk.Button(
+        GlassButton(
             top,
             text="Open Folder",
             command=self._open_summary_folder,
@@ -1038,9 +1089,9 @@ class CCTVDesktopApp:
             pady=6,
             cursor="hand2",
         ).pack(side="right", padx=(6, 0))
-        tk.Button(
+        GlassButton(
             top,
-            text="Download Both (Video & PDF)",
+            text="Video + PDF",
             command=self._download_both_summaries,
             bg=COLORS["cyan"],
             fg="#071a1c",
@@ -1050,7 +1101,7 @@ class CCTVDesktopApp:
             pady=6,
             cursor="hand2",
         ).pack(side="right", padx=(6, 0))
-        tk.Button(
+        GlassButton(
             top,
             text="Download Selected",
             command=self._download_selected_recording,
@@ -1062,7 +1113,7 @@ class CCTVDesktopApp:
             pady=6,
             cursor="hand2",
         ).pack(side="right", padx=(6, 0))
-        tk.Button(
+        GlassButton(
             top,
             text="Open Selected",
             command=self._open_selected_recording,
@@ -1074,7 +1125,7 @@ class CCTVDesktopApp:
             pady=6,
             cursor="hand2",
         ).pack(side="right", padx=(6, 0))
-        tk.Button(
+        GlassButton(
             top,
             text="Refresh",
             command=self._refresh_recordings_list,
@@ -1092,41 +1143,162 @@ class CCTVDesktopApp:
             text=f"Folder: {self.summary_settings['output_directory']}",
             bg=COLORS["bg"],
             fg=COLORS["muted"],
-            font=("Segoe UI", 8),
+            font=("Segoe UI", 9),
             anchor="w",
         )
-        self.recordings_path_label.pack(fill="x", pady=(0, 8))
+        self.recordings_path_label.pack(fill="x", pady=(0, 10))
 
-        table_frame = tk.Frame(
-            container,
+        shell, self.recordings_content_host = glass_panel(container, COLORS["panel"])
+        shell.pack(fill="both", expand=True)
+
+        # Big-icon Dated Folder grid view (shown at root level)
+        self.recordings_folder_view = tk.Frame(
+            self.recordings_content_host,
             bg=COLORS["panel"],
-            highlightthickness=1,
+            highlightthickness=0,
             highlightbackground=COLORS["border"],
         )
-        table_frame.pack(fill="both", expand=True)
-
-        cols = ("name", "type", "size", "modified")
-        self.recordings_tree = ttk.Treeview(
-            table_frame, columns=cols, show="headings", style="CCTV.Treeview"
+        self.recordings_folder_canvas = tk.Canvas(
+            self.recordings_folder_view,
+            bg=COLORS["panel"],
+            highlightthickness=0,
+            bd=0,
         )
-        self.recordings_tree.pack(fill="both", expand=True, padx=1, pady=1)
-        self.recordings_tree.bind("<Double-1>", lambda _e: self._open_selected_recording())
+        self.recordings_folder_scrollbar = ttk.Scrollbar(
+            self.recordings_folder_view,
+            orient="vertical",
+            style="Glass.Vertical.TScrollbar",
+            command=self.recordings_folder_canvas.yview,
+        )
+        self.recordings_folder_canvas.configure(
+            yscrollcommand=self.recordings_folder_scrollbar.set
+        )
+        self.recordings_folder_scrollbar.pack(side="right", fill="y")
+        self.recordings_folder_canvas.pack(side="left", fill="both", expand=True)
+
+        self.recordings_folder_inner = tk.Frame(
+            self.recordings_folder_canvas,
+            bg=COLORS["panel"],
+        )
+        self._recordings_canvas_window = self.recordings_folder_canvas.create_window(
+            (0, 0),
+            window=self.recordings_folder_inner,
+            anchor="nw",
+        )
+        self.recordings_folder_inner.bind(
+            "<Configure>",
+            lambda _e: self.recordings_folder_canvas.configure(
+                scrollregion=self.recordings_folder_canvas.bbox("all")
+            ),
+        )
+        self.recordings_folder_canvas.bind(
+            "<Configure>", self._on_recordings_folder_canvas_resize
+        )
+        self.recordings_folder_canvas.bind(
+            "<MouseWheel>",
+            lambda e: self.recordings_folder_canvas.yview_scroll(
+                int(-1 * (e.delta / 120)), "units"
+            ),
+        )
+
+        # Files card list view (shown inside a selected dated folder)
+        self.recordings_files_view = tk.Frame(
+            self.recordings_content_host,
+            bg=COLORS["panel"],
+            highlightthickness=0,
+            highlightbackground=COLORS["border"],
+        )
+        self.recordings_filter_bar = tk.Frame(
+            self.recordings_files_view,
+            bg=COLORS["panel_light"],
+            padx=14,
+            pady=10,
+        )
+        self.recordings_filter_bar.pack(fill="x")
+        tk.Frame(self.recordings_files_view, bg=COLORS["border"], height=1).pack(fill="x")
+
+        files_body = tk.Frame(self.recordings_files_view, bg=COLORS["panel"])
+        files_body.pack(fill="both", expand=True)
+
+        self.recordings_files_canvas = tk.Canvas(
+            files_body,
+            bg=COLORS["panel"],
+            highlightthickness=0,
+            bd=0,
+        )
+        self.recordings_files_scrollbar = ttk.Scrollbar(
+            files_body,
+            orient="vertical",
+            style="Glass.Vertical.TScrollbar",
+            command=self.recordings_files_canvas.yview,
+        )
+        self.recordings_files_canvas.configure(
+            yscrollcommand=self.recordings_files_scrollbar.set
+        )
+        self.recordings_files_scrollbar.pack(side="right", fill="y")
+        self.recordings_files_canvas.pack(side="left", fill="both", expand=True)
+
+        self.recordings_files_inner = tk.Frame(
+            self.recordings_files_canvas,
+            bg=COLORS["panel"],
+        )
+        self._recordings_files_window = self.recordings_files_canvas.create_window(
+            (0, 0),
+            window=self.recordings_files_inner,
+            anchor="nw",
+        )
+        self.recordings_files_inner.bind(
+            "<Configure>",
+            lambda _e: self.recordings_files_canvas.configure(
+                scrollregion=self.recordings_files_canvas.bbox("all")
+            ),
+        )
+        self.recordings_files_canvas.bind(
+            "<Configure>",
+            lambda e: self.recordings_files_canvas.itemconfigure(
+                self._recordings_files_window, width=e.width
+            ),
+        )
+        self.recordings_files_canvas.bind(
+            "<MouseWheel>",
+            lambda e: self.recordings_files_canvas.yview_scroll(
+                int(-1 * (e.delta / 120)), "units"
+            ),
+        )
+
         self._recording_paths = {}
+        self._big_folder_icon = self._create_big_folder_icon(size=(76, 62))
+        self._file_type_icons = {
+            kind: self._create_file_type_icon(kind, size=(44, 44))
+            for kind in ("video", "pdf", "text", "image", "other")
+        }
 
     def _build_analytics_page(self, parent):
         container = tk.Frame(parent, bg=COLORS["bg"])
-        container.pack(fill="both", expand=True, padx=24, pady=20)
+        container.pack(fill="both", expand=True, padx=16, pady=12)
 
         top = tk.Frame(container, bg=COLORS["bg"])
         top.pack(fill="x", pady=(0, 14))
+        title_box = tk.Frame(top, bg=COLORS["bg"])
+        title_box.pack(side="left")
         tk.Label(
-            top,
+            title_box,
             text="Security Analytics Dashboard",
             bg=COLORS["bg"],
             fg=COLORS["text"],
             font=("Segoe UI", 16, "bold"),
-        ).pack(side="left")
-        tk.Button(
+            anchor="w",
+        ).pack(anchor="w")
+        tk.Label(
+            title_box,
+            text="Recorded incident metrics, category distribution, and searchable event history",
+            bg=COLORS["bg"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 9),
+            anchor="w",
+        ).pack(anchor="w", pady=(2, 0))
+
+        GlassButton(
             top,
             text="Export All CSV",
             command=self._export_db_csv,
@@ -1138,7 +1310,7 @@ class CCTVDesktopApp:
             pady=6,
             cursor="hand2",
         ).pack(side="right", padx=(6, 0))
-        tk.Button(
+        GlassButton(
             top,
             text="Refresh",
             command=self._refresh_analytics_page,
@@ -1151,90 +1323,138 @@ class CCTVDesktopApp:
             cursor="hand2",
         ).pack(side="right")
 
-        # KPI Row
+        # KPI Row (Total + 4 detector categories)
         kpi_row = tk.Frame(container, bg=COLORS["bg"])
-        kpi_row.pack(fill="x", pady=(0, 14))
+        kpi_row.pack(fill="x", pady=(0, 8))
         self.analytics_kpis = {}
+        self.analytics_kpi_subs = {}
         for key, label, color in (
+            ("total", "Total Incidents", COLORS["accent"]),
             ("accident", "Total Accidents", COLORS["red"]),
-            ("illegal_parking", "Illegal Parking Alerts", COLORS["orange"]),
+            ("illegal_parking", "Illegal Parking", COLORS["orange"]),
             ("unauthorized_entry", "Unauthorized Entries", COLORS["magenta"]),
             ("group_forming", "Group Events", COLORS["cyan"]),
         ):
-            card = tk.Frame(
-                kpi_row,
-                bg=COLORS["panel"],
-                highlightthickness=1,
-                highlightbackground=COLORS["border"],
-            )
-            card.pack(side="left", expand=True, fill="x", padx=4)
+            shell, card = glass_panel(kpi_row, COLORS["panel"], padding=6)
+            shell.pack(side="left", expand=True, fill="x", padx=4)
             tk.Frame(card, bg=color, height=3).pack(fill="x")
+            tk.Label(
+                card,
+                text=label.upper(),
+                bg=COLORS["panel"],
+                fg=COLORS["muted"],
+                font=("Segoe UI", 8, "bold"),
+                anchor="w",
+            ).pack(fill="x", padx=14, pady=(10, 2))
             val = tk.Label(
                 card,
                 text="0",
                 bg=COLORS["panel"],
                 fg=color,
                 font=("Segoe UI", 22, "bold"),
+                anchor="w",
             )
-            val.pack(pady=(12, 2))
-            tk.Label(
+            val.pack(fill="x", padx=14)
+            sub = tk.Label(
                 card,
-                text=label,
+                text="0% of total" if key != "total" else "All categories",
                 bg=COLORS["panel"],
-                fg=COLORS["muted"],
-                font=("Segoe UI", 9),
-            ).pack(pady=(0, 12))
+                fg=COLORS["text_soft"],
+                font=("Segoe UI", 8),
+                anchor="w",
+            )
+            sub.pack(fill="x", padx=14, pady=(2, 10))
             self.analytics_kpis[key] = val
+            self.analytics_kpi_subs[key] = sub
 
-        # Distribution bar chart canvas
-        chart_card = tk.Frame(
-            container,
-            bg=COLORS["panel"],
-            highlightthickness=1,
-            highlightbackground=COLORS["border"],
-        )
-        chart_card.pack(fill="x", pady=(0, 14))
+        # Two-column charts row
+        charts_row = tk.Frame(container, bg=COLORS["bg"])
+        charts_row.pack(fill="x", pady=(0, 8))
+        charts_row.grid_columnconfigure(0, weight=3, uniform="chart_col")
+        charts_row.grid_columnconfigure(1, weight=2, uniform="chart_col")
+
+        # Left: Horizontal bar distribution chart
+        shell, bar_card = glass_panel(charts_row, COLORS["panel"], padding=6)
+        shell.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         tk.Label(
-            chart_card,
+            bar_card,
             text="EVENT DISTRIBUTION (ALL RECORDED HISTORY)",
             bg=COLORS["panel"],
             fg=COLORS["muted"],
             font=("Segoe UI", 8, "bold"),
             anchor="w",
-        ).pack(fill="x", padx=16, pady=(10, 4))
+        ).pack(fill="x", padx=16, pady=(12, 6))
         self.analytics_canvas = tk.Canvas(
-            chart_card, bg=COLORS["panel"], height=120, highlightthickness=0
+            bar_card, bg=COLORS["panel"], height=144, highlightthickness=0
         )
-        self.analytics_canvas.pack(fill="x", padx=16, pady=(0, 10))
+        self.analytics_canvas.pack(fill="both", expand=True, padx=16, pady=(0, 12))
+        self.analytics_canvas.bind("<Configure>", lambda _e: self._draw_analytics_charts())
 
-        # History table
-        table_card = tk.Frame(
-            container,
+        # Right: Donut share + legend
+        shell, donut_card = glass_panel(charts_row, COLORS["panel"], padding=6)
+        shell.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        tk.Label(
+            donut_card,
+            text="CATEGORY SHARE BREAKDOWN",
             bg=COLORS["panel"],
-            highlightthickness=1,
-            highlightbackground=COLORS["border"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8, "bold"),
+            anchor="w",
+        ).pack(fill="x", padx=16, pady=(12, 6))
+        donut_body = tk.Frame(donut_card, bg=COLORS["panel"])
+        donut_body.pack(fill="both", expand=True, padx=16, pady=(0, 12))
+        self.analytics_donut_label = tk.Label(donut_body, bg=COLORS["panel"])
+        self.analytics_donut_label.pack(side="left", padx=(0, 14))
+        self.analytics_legend_frame = tk.Frame(donut_body, bg=COLORS["panel"])
+        self.analytics_legend_frame.pack(side="left", fill="both", expand=True)
+
+        # History table with filter bar
+        shell, table_card = glass_panel(container, COLORS["panel"], padding=6)
+        shell.pack(fill="both", expand=True)
+
+        self.analytics_filter_bar = tk.Frame(
+            table_card,
+            bg=COLORS["panel_light"],
+            padx=12,
+            pady=8,
         )
-        table_card.pack(fill="both", expand=True)
+        self.analytics_filter_bar.pack(fill="x")
+        tk.Frame(table_card, bg=COLORS["border"], height=1).pack(fill="x")
+
+        tree_wrap = tk.Frame(table_card, bg=COLORS["panel"])
+        tree_wrap.pack(fill="both", expand=True)
+
         cols = ("timestamp", "type", "severity", "title", "zone", "details")
         self.analytics_tree = ttk.Treeview(
-            table_card, columns=cols, show="headings", style="CCTV.Treeview"
+            tree_wrap, columns=cols, show="headings", style="CCTV.Treeview"
         )
+        analytics_scroll = ttk.Scrollbar(
+            tree_wrap, orient="vertical", style="Glass.Vertical.TScrollbar", command=self.analytics_tree.yview
+        )
+        self.analytics_tree.configure(yscrollcommand=analytics_scroll.set)
         for col, title, width in (
             ("timestamp", "Timestamp", 160),
             ("type", "Type", 150),
-            ("severity", "Severity", 90),
+            ("severity", "Severity", 95),
             ("title", "Title", 200),
             ("zone", "Zone", 150),
             ("details", "Details", 380),
         ):
-            self.analytics_tree.heading(col, text=title)
+            self.analytics_tree.heading(col, text=title, anchor="w")
             self.analytics_tree.column(col, width=width, anchor="w")
-        self.analytics_tree.pack(fill="both", expand=True, padx=1, pady=1)
+
+        self.analytics_tree.tag_configure("accident", foreground=COLORS["red"])
+        self.analytics_tree.tag_configure("illegal_parking", foreground=COLORS["orange"])
+        self.analytics_tree.tag_configure("unauthorized_entry", foreground=COLORS["magenta"])
+        self.analytics_tree.tag_configure("group_forming", foreground=COLORS["cyan"])
+
+        analytics_scroll.pack(side="right", fill="y")
+        self.analytics_tree.pack(side="left", fill="both", expand=True, padx=1, pady=1)
 
     def _build_status_bar(self):
         status = tk.Frame(self.root, bg=COLORS["panel"], height=28)
         status.grid(row=2, column=0, sticky="ew")
-        status.grid_propagate(False)
+        status.pack_propagate(False)
         tk.Label(
             status,
             text="●  SYSTEM OPERATIONAL",
@@ -1398,7 +1618,7 @@ class CCTVDesktopApp:
         dialog = tk.Toplevel(self.root)
         dialog.title("CCTV Settings")
         dialog.configure(bg=COLORS["bg"])
-        dialog.geometry("580x570")
+        dialog.minsize(620, 0)
         dialog.resizable(False, False)
         dialog.transient(self.root)
         dialog.grab_set()
@@ -1419,44 +1639,32 @@ class CCTVDesktopApp:
         ).pack(anchor="w", padx=24, pady=(0, 12))
 
         # Summary card
-        form = tk.Frame(
-            dialog,
-            bg=COLORS["panel"],
-            highlightthickness=1,
-            highlightbackground=COLORS["border"],
-        )
-        form.pack(fill="x", padx=24, pady=(0, 10))
+        shell, form = glass_panel(dialog, COLORS["panel"], padding=6)
+        shell.pack(fill="x", padx=24, pady=(0, 10))
         tk.Label(
             form, text="SUMMARY SCHEDULE", bg=COLORS["panel"], fg=COLORS["muted"],
             font=("Segoe UI", 7, "bold"),
         ).pack(anchor="w", padx=16, pady=(10, 4))
 
-        interval_row = tk.Frame(form, bg=COLORS["panel"])
-        interval_row.pack(fill="x", padx=16, pady=3)
         tk.Label(
-            interval_row, text="Generate summary every", bg=COLORS["panel"],
-            fg=COLORS["text"], font=("Segoe UI", 8),
-        ).pack(side="left")
-        interval_var = tk.StringVar(master=dialog, value=str(self.summary_settings["interval_hours"]))
-        tk.Spinbox(
-            interval_row, from_=1, to=24, width=5, textvariable=interval_var,
-            bg=COLORS["panel_light"], fg=COLORS["text"],
-            buttonbackground=COLORS["panel_hover"], relief="flat", font=("Segoe UI", 8),
-        ).pack(side="left", padx=(10, 6))
-        tk.Label(
-            interval_row, text="hour(s)", bg=COLORS["panel"],
-            fg=COLORS["muted"], font=("Segoe UI", 8),
-        ).pack(side="left")
+            form, text="Interval summaries merge automatically at midnight or when monitoring stops.",
+            wraplength=520, justify="left", bg=COLORS["panel"], fg=COLORS["text"],
+        ).pack(anchor="w", padx=16, pady=(6, 4))
 
-        daily_merge_var = tk.BooleanVar(
-            master=dialog, value=self.summary_settings["daily_merge_enabled"]
+        interval_row = tk.Frame(form, bg=COLORS["panel"])
+        interval_row.pack(fill="x", padx=16, pady=(2, 6))
+        tk.Label(
+            interval_row, text="Summary interval (minutes):",
+            bg=COLORS["panel"], fg=COLORS["text_soft"], font=("Segoe UI", 8, "bold"),
+        ).pack(side="left")
+        interval_var = tk.StringVar(
+            master=dialog, value=str(self.summary_settings.get("interval_minutes", 10))
         )
-        tk.Checkbutton(
-            form, text="Merge interval summaries after each 24-hour cycle",
-            variable=daily_merge_var, bg=COLORS["panel"], fg=COLORS["text"],
-            activebackground=COLORS["panel"], activeforeground=COLORS["text"],
-            selectcolor=COLORS["panel_light"], font=("Segoe UI", 8),
-        ).pack(anchor="w", padx=14, pady=3)
+        tk.Entry(
+            interval_row, textvariable=interval_var, width=6,
+            bg=COLORS["panel_light"], fg=COLORS["text"],
+            insertbackground=COLORS["text"], relief="flat", font=("Segoe UI", 9),
+        ).pack(side="right", ipady=3)
 
         tk.Label(
             form, text="Output folder", bg=COLORS["panel"], fg=COLORS["muted"],
@@ -1469,7 +1677,7 @@ class CCTVDesktopApp:
             output_row, textvariable=output_var, bg=COLORS["panel_light"],
             fg=COLORS["text"], insertbackground=COLORS["text"], relief="flat", font=("Segoe UI", 8),
         ).pack(side="left", fill="x", expand=True, ipady=4)
-        tk.Button(
+        GlassButton(
             output_row, text="Browse",
             command=lambda: self._choose_summary_folder(output_var, dialog),
             bg=COLORS["panel_hover"], fg=COLORS["text"], relief="flat",
@@ -1477,13 +1685,8 @@ class CCTVDesktopApp:
         ).pack(side="left", padx=(6, 0))
 
         # Detection settings card
-        det_form = tk.Frame(
-            dialog,
-            bg=COLORS["panel"],
-            highlightthickness=1,
-            highlightbackground=COLORS["border"],
-        )
-        det_form.pack(fill="x", padx=24, pady=(0, 10))
+        shell, det_form = glass_panel(dialog, COLORS["panel"], padding=6)
+        shell.pack(fill="x", padx=24, pady=(0, 10))
         tk.Label(
             det_form, text="DETECTION THRESHOLDS", bg=COLORS["panel"], fg=COLORS["muted"],
             font=("Segoe UI", 7, "bold"),
@@ -1566,16 +1769,16 @@ class CCTVDesktopApp:
 
         buttons = tk.Frame(dialog, bg=COLORS["bg"])
         buttons.pack(fill="x", padx=24, pady=(0, 18))
-        tk.Button(
+        GlassButton(
             buttons, text="Cancel", command=dialog.destroy,
             bg=COLORS["panel_hover"], fg=COLORS["text"],
             activebackground=COLORS["border"], relief="flat",
             font=("Segoe UI", 9), padx=16, pady=8, cursor="hand2",
         ).pack(side="right", padx=(8, 0))
-        tk.Button(
+        GlassButton(
             buttons, text="Save settings",
             command=lambda: self._save_summary_settings(
-                dialog, interval_var, daily_merge_var, output_var,
+                dialog, output_var, interval_var,
                 dwell_var, grp_var, sens_var, animals_var, sound_var, loop_var,
             ),
             bg=COLORS["accent"], fg="white",
@@ -1593,20 +1796,20 @@ class CCTVDesktopApp:
             output_var.set(folder)
 
     def _save_summary_settings(
-        self, dialog, interval_var, daily_merge_var, output_var,
+        self, dialog, output_var, interval_var,
         dwell_var, grp_var, sens_var, animals_var, sound_var, loop_var,
     ):
         try:
-            interval_hours = int(interval_var.get())
             output_directory = str(Path(output_var.get()).expanduser().resolve())
+            interval_minutes = int(interval_var.get())
             dwell_seconds = int(dwell_var.get())
             group_min_size = int(grp_var.get())
             accident_sensitivity = float(sens_var.get())
 
-            if not 1 <= interval_hours <= 24:
-                raise ValueError("Summary interval must be between 1 and 24 hours.")
             if not output_var.get().strip():
                 raise ValueError("Choose an output folder.")
+            if not 1 <= interval_minutes <= 1440:
+                raise ValueError("Summary interval must be between 1 and 1440 minutes.")
             if not 2 <= dwell_seconds <= 120:
                 raise ValueError("Parking dwell time must be between 2 and 120 seconds.")
             if not 2 <= group_min_size <= 15:
@@ -1618,8 +1821,9 @@ class CCTVDesktopApp:
             return
 
         settings = {
-            "interval_hours": interval_hours,
-            "daily_merge_enabled": daily_merge_var.get(),
+            "interval_minutes": interval_minutes,
+            "interval_hours": 1,
+            "daily_merge_enabled": True,
             "output_directory": output_directory,
             "parking_dwell_seconds": dwell_seconds,
             "parking_movement_fraction": self.summary_settings.get("parking_movement_fraction", 0.03),
@@ -1656,7 +1860,7 @@ class CCTVDesktopApp:
     # ------------------------------------------------------------------
 
     def _set_zone_mode(self, mode):
-        self.zone_mode.set(mode)
+        self.zone_mode = mode
         with self.zones_lock:
             self.drawing_zone = False
             self.zone_points.clear()
@@ -1714,7 +1918,7 @@ class CCTVDesktopApp:
             self.drawing_zone = True
             self.zone_points.clear()
         self.video_label.configure(cursor="crosshair")
-        kind = "no-parking" if self.zone_mode.get() == "parking" else "restricted"
+        kind = "no-parking" if self.zone_mode == "parking" else "restricted"
         self.zone_action_label.configure(
             text=f"Click 3+ points around the {kind} area, then press Save zone.",
             fg=COLORS["accent"],
@@ -1733,7 +1937,8 @@ class CCTVDesktopApp:
         if not 0 <= x < image_width or not 0 <= y < image_height:
             return
 
-        normalized_point = (x / image_width, y / image_height)
+        left, top, span_x, span_y = self.preview_crop
+        normalized_point = (left + span_x * x / image_width, top + span_y * y / image_height)
         with self.zones_lock:
             self.zone_points.append(normalized_point)
             point_count = len(self.zone_points)
@@ -1760,7 +1965,7 @@ class CCTVDesktopApp:
         self.zone_action_label.configure(text="Zone drawing cancelled.", fg=COLORS["muted"])
 
     def _save_active_zone(self):
-        mode = self.zone_mode.get()
+        mode = self.zone_mode
         with self.zones_lock:
             points = list(self.zone_points)
             existing = list(self.no_parking_zones if mode == "parking" else self.restricted_zones)
@@ -1799,7 +2004,7 @@ class CCTVDesktopApp:
         self._add_event(f"{zone['name']} saved.", category="info")
 
     def _remove_last_zone(self):
-        mode = self.zone_mode.get()
+        mode = self.zone_mode
         path = self.parking_zone_path if mode == "parking" else self.restricted_zone_path
         with self.zones_lock:
             zones = self.no_parking_zones if mode == "parking" else self.restricted_zones
@@ -1833,7 +2038,7 @@ class CCTVDesktopApp:
         self._add_event(f"{zone['name']} removed.", category="info")
 
     def _clear_mode_zones(self):
-        mode = self.zone_mode.get()
+        mode = self.zone_mode
         label = "no-parking" if mode == "parking" else "restricted"
         path = self.parking_zone_path if mode == "parking" else self.restricted_zone_path
         with self.zones_lock:
@@ -1873,6 +2078,12 @@ class CCTVDesktopApp:
             self._start_stream()
 
     def _start_stream(self):
+        if self.closing or self.running:
+            return
+        if self._capture_thread and self._capture_thread.is_alive():
+            self.root.after(50, self._start_stream)
+            return
+        self._pending_preview.clear()
         self.running = True
         self.paused = False
         self.stream_started_at = None
@@ -1893,12 +2104,13 @@ class CCTVDesktopApp:
         )
         self.status_values["Connection"].configure(text="Connecting", fg=COLORS["yellow"])
         self._add_event(f"Starting stream from {self.source_label_text}.", category="info")
-        threading.Thread(target=self._capture_loop, daemon=True).start()
+        self._capture_thread = threading.Thread(target=self._capture_loop, args=(self.camera,), daemon=True)
+        self._capture_thread.start()
 
     def _stop_stream(self):
         self.running = False
         self.stream_started_at = None
-        self.camera.release()
+        self._pending_preview.clear()
         self._stop_summary_recorder()
         self.start_button.configure(text="▶  Start live view", bg=COLORS["accent"])
         self.pause_button.configure(text="Pause")
@@ -1920,6 +2132,8 @@ class CCTVDesktopApp:
         )
         self._refresh_zone_ui()
         self._refresh_group_status([])
+        self._preview_frame = None
+        self._draw_placeholder()
         self._add_event("Monitoring stopped.", category="info")
 
     def _toggle_pause(self):
@@ -1933,12 +2147,14 @@ class CCTVDesktopApp:
         )
 
     def _start_summary_recorder(self):
+        interval_minutes = self.summary_settings.get("interval_minutes", 10)
         try:
             recorder = SegmentGenerator(
                 output_directory=self.summary_settings["output_directory"],
-                interval_hours=self.summary_settings["interval_hours"],
+                interval_hours=self.summary_settings.get("interval_hours", 1),
+                interval_minutes=interval_minutes,
                 daily_merge_enabled=self.summary_settings["daily_merge_enabled"],
-                on_result=self._dispatch_summary_result,
+                on_result=self._summary_results.put,
                 pre_event_seconds=10.0,
                 post_event_seconds=10.0,
             )
@@ -1947,12 +2163,15 @@ class CCTVDesktopApp:
             self.root.after(0, lambda error=str(exc): self._summary_failed(error))
             return
 
-        self.summary_recorder = recorder
+        self.summary_recorder = RecordingQueue(recorder, self._summary_results.put)
         self.root.after(0, lambda: (
             self.status_values["Summary"].configure(
-                text=f"Every {self.summary_settings['interval_hours']}h", fg=COLORS["green"]
+                text=f"Every {interval_minutes}m", fg=COLORS["green"]
             ),
-            self._add_event("Interval summary recorder started.", category="info"),
+            self._add_event(
+                f"Interval summary recorder started (every {interval_minutes} min).",
+                category="info",
+            ),
         ))
 
     def _stop_summary_recorder(self, wait=False):
@@ -1961,14 +2180,6 @@ class CCTVDesktopApp:
         if recorder is not None:
             recorder.close(wait=wait)
 
-    def _dispatch_summary_result(self, result):
-        if self.closing:
-            return
-        try:
-            self.root.after(0, lambda item=result: self._handle_summary_result(item))
-        except tk.TclError:
-            return
-
     def _handle_summary_result(self, result):
         if result["type"] == "error":
             self._summary_failed(result["message"])
@@ -1976,16 +2187,19 @@ class CCTVDesktopApp:
         if result["type"] == "interval":
             title = "Partial summary saved" if result["partial"] else "Interval summary saved"
             self.status_values["Summary"].configure(text="Interval saved", fg=COLORS["green"])
-            details = f"{title}: {result['report_path']}"
+            details = f"{title}: {result['report_path'] or 'PDF unavailable'}"
             if result["video_path"]:
                 details += f" | video: {result['video_path']}"
             self._add_event(details, category="info")
         else:
-            self.status_values["Summary"].configure(text="24h merge done", fg=COLORS["green"])
-            details = f"24-hour summary generated: {result['report_path']}"
+            label = result["type"].title()
+            self.status_values["Summary"].configure(text=f"{label} saved", fg=COLORS["green"])
+            details = f"{label} summary generated: {result['report_path'] or 'PDF unavailable'}"
             if result["video_path"]:
                 details += f" | video: {result['video_path']}"
             self._add_event(details, category="info")
+        if self.active_tab == "Recordings":
+            self._refresh_recordings_list()
 
     def _summary_failed(self, error):
         self.status_values["Summary"].configure(text="Error", fg=COLORS["red"])
@@ -1995,17 +2209,31 @@ class CCTVDesktopApp:
     # Main Detection Loop
     # ------------------------------------------------------------------
 
-    def _capture_loop(self):
-        if not self.camera.connect():
+    def _capture_loop(self, camera):
+        try:
+            self._monitor_source(camera)
+        except Exception as exc:
+            if self.running:
+                self.root.after(0, self._stop_stream)
+                self.root.after(0, lambda message=str(exc): self._add_event(message, category="error"))
+        finally:
+            self._stop_summary_recorder()
+            if self._live_reader is not None:
+                self._live_reader.close()
+                self._live_reader = None
+            else:
+                camera.release()
+
+    def _monitor_source(self, camera):
+        if not camera.connect():
             if self.running:
                 self.root.after(0, self._camera_failed)
             return
         if not self.running:
-            self.camera.release()
             return
         self.stream_started_at = time.monotonic()
-        source_fps = self.camera.get_source_fps()
-        min_frame_interval = (1.0 / source_fps) if self.camera.is_video_file and source_fps > 0 else 0.0
+        source_fps = camera.get_source_fps()
+        min_frame_interval = (1.0 / source_fps) if camera.is_video_file and source_fps > 0 else 0.0
 
         try:
             if self.detector is None:
@@ -2021,13 +2249,12 @@ class CCTVDesktopApp:
             self.root.after(0, lambda err=type(exc).__name__: self._ai_unavailable(err))
 
         if not self.running:
-            self.camera.release()
             return
 
         self.root.after(0, lambda: (
             self.feed_status.configure(text="Monitoring active", fg=COLORS["green"]),
             self.live_label.configure(
-                text="●  PLAYING" if self.camera.is_video_file else "●  LIVE",
+                text="●  PLAYING" if camera.is_video_file else "●  LIVE",
                 fg=COLORS["green"],
             ),
             self.source_dot.configure(fg=COLORS["green"]),
@@ -2042,7 +2269,15 @@ class CCTVDesktopApp:
             self._refresh_zone_ui(),
             self._add_event(f"Connected to {self.source_label_text}.", category="info"),
         ))
+        if not self.running:
+            return
         self._start_summary_recorder()
+        if not self.running:
+            self._stop_summary_recorder()
+            return
+        if not camera.is_video_file:
+            self._live_reader = LiveReader(camera)
+        failed_since = None
 
         frame_count = 0
         fps_start = time.time()
@@ -2054,16 +2289,24 @@ class CCTVDesktopApp:
                 time.sleep(0.05)
                 continue
 
-            frame, timestamp = self.camera.read_frame()
+            if self._live_reader is not None:
+                frame, timestamp, captured_at = self._live_reader.take()
+            else:
+                frame, timestamp = camera.read_frame()
+                captured_at = time.monotonic()
+            if not self.running or self.paused:
+                continue
             if frame is None:
-                if self.camera.is_video_file and not self.camera.loop_video:
+                if not self.running:
+                    break
+                if failed_since is None:
+                    failed_since = time.monotonic()
+                if camera.is_video_file or time.monotonic() - failed_since >= 3:
                     self.root.after(0, self._stop_stream)
-                    self.root.after(
-                        0, lambda: self._add_event("Video playback finished.", category="info")
-                    )
                     break
                 time.sleep(0.05)
                 continue
+            failed_since = None
 
             # Motion detection
             motion_percentage = 0.0
@@ -2085,7 +2328,7 @@ class CCTVDesktopApp:
 
             # YOLO tracking
             results = None
-            raw_frame = frame.copy()
+            raw_frame = frame
             if self.detector is not None:
                 try:
                     frame, results = self.detector.track_objects(frame)
@@ -2095,7 +2338,9 @@ class CCTVDesktopApp:
                     self.root.after(0, lambda err=type(exc).__name__: self._ai_unavailable(err))
 
             visual_accidents = []
-            if self.detector is not None:
+            if not self.running:
+                break
+            if self.enabled_features["accidents"] and self.detector is not None:
                 visual_accidents = self.detector.detect_accident_boxes(raw_frame)
 
             frame_height, frame_width = frame.shape[:2]
@@ -2104,7 +2349,7 @@ class CCTVDesktopApp:
                 restricted_zones = list(self.restricted_zones)
                 draft_points = list(self.zone_points)
                 drawing_zone = self.drawing_zone
-                drawing_mode = self.zone_mode.get()
+                drawing_mode = self.zone_mode
 
             # 1) Accident Detection
             active_accidents = []
@@ -2192,9 +2437,10 @@ class CCTVDesktopApp:
             self.group_detector.draw_groups(frame, active_groups)
 
             # HUD header overlay
-            overlay = frame.copy()
-            cv2.rectangle(overlay, (0, 0), (frame_width, 58), (7, 12, 20), -1)
-            cv2.addWeighted(overlay, 0.72, frame, 0.28, 0, frame)
+            header = frame[:59]
+            overlay = np.empty_like(header)
+            overlay[:] = (7, 12, 20)
+            cv2.addWeighted(overlay, 0.72, header, 0.28, 0, header)
             cv2.putText(
                 frame,
                 f"VISION CCTV  |  {self.source_label_text.upper()}",
@@ -2208,7 +2454,7 @@ class CCTVDesktopApp:
                 cv2.FONT_HERSHEY_SIMPLEX, 0.48, (180, 196, 214), 1, cv2.LINE_AA,
             )
 
-            badge_text = "PLAY" if self.camera.is_video_file else "LIVE"
+            badge_text = "PLAY" if camera.is_video_file else "LIVE"
             cv2.circle(frame, (frame_width - 66, 22), 5, (70, 80, 245), -1, cv2.LINE_AA)
             cv2.putText(
                 frame, badge_text, (frame_width - 54, 27),
@@ -2231,9 +2477,10 @@ class CCTVDesktopApp:
                 self.latest_annotated_frame = frame
 
             # Summarizer recorder
-            if self.summary_recorder is not None:
+            recorder = self.summary_recorder
+            if recorder is not None:
                 try:
-                    self.summary_recorder.process_frame(frame, motion_now, timestamp, summary_events)
+                    recorder.process_frame(frame, motion_now, timestamp, summary_events, captured_at)
                 except Exception as exc:
                     self._stop_summary_recorder()
                     self.root.after(0, lambda err=str(exc): self._summary_failed(err))
@@ -2272,8 +2519,8 @@ class CCTVDesktopApp:
                     ),
                 )
 
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            self.root.after(0, lambda img=rgb, tv=timestamp: self._update_frame(img, tv))
+            # Rendering never blocks capture or queues stale Tk callbacks.
+            self._pending_preview.append((frame, timestamp))
 
             # Pace video file playback near native FPS
             if min_frame_interval > 0:
@@ -2673,7 +2920,6 @@ class CCTVDesktopApp:
         )
         self.status_values["Connection"].configure(text="Offline", fg=COLORS["red"])
         self._add_event(f"Failed to connect to {self.source_label_text}.", category="error")
-        self.camera.release()
 
     def _ai_unavailable(self, error):
         self.feed_status.configure(
@@ -2687,44 +2933,90 @@ class CCTVDesktopApp:
     # Frame Rendering & Placeholder
     # ------------------------------------------------------------------
 
+    def _restore_camera(self, _event):
+        if self.active_tab == "Live" and self.camera_expanded:
+            self._toggle_camera_view()
+
+    def _toggle_camera_view(self):
+        self.camera_expanded = not self.camera_expanded
+        if self.camera_expanded:
+            self.inspector_panel.grid_remove()
+            self.zone_panel.grid_remove()
+            self.camera_panel.grid_configure(columnspan=2, padx=8)
+            self.expand_camera.configure(text="Exit view")
+        else:
+            self.camera_panel.grid_configure(columnspan=1, padx=(8, 4))
+            self.inspector_panel.grid()
+            self.zone_panel.grid()
+            self.expand_camera.configure(text="Expand view")
+
+    def _toggle_preview_mode(self):
+        self.fill_preview = not self.fill_preview
+        self.preview_mode.configure(text="Show full frame" if self.fill_preview else "Fill panel")
+        if self._preview_frame is not None:
+            self._update_frame(*self._preview_frame)
+
     def _on_video_resize(self, _event):
+        if self.running and self.paused and self._preview_frame is not None:
+            self._update_frame(*self._preview_frame)
         if not self.running:
-            self._draw_placeholder()
+            if getattr(self, "_standby_timer", None):
+                self.root.after_cancel(self._standby_timer)
+            self._standby_timer = self.root.after(65, self._draw_placeholder)
 
     def _draw_placeholder(self):
-        width = max(self.video_label.winfo_width(), 1)
-        height = max(self.video_label.winfo_height(), 1)
-        image = Image.new("RGB", (width, height), (5, 8, 13))
-        draw = ImageDraw.Draw(image)
-        cx, cy = width // 2, height // 2
+        self._standby_timer = None
+        if self.running or self.closing:
+            return
+        size = self.video_label.winfo_width(), self.video_label.winfo_height()
+        if min(size) > 1:
+            self.photo = ImageTk.PhotoImage(standby(*size))
+            self.video_label.configure(image=self.photo)
 
-        for inset in (0, 22, 44):
-            draw.rectangle(
-                (cx - 120 - inset, cy - 62 - inset, cx + 120 + inset, cy + 62 + inset),
-                outline=(28, 42, 64),
-                width=1,
-            )
-        # Corner crosshairs
-        draw.line((cx - 16, cy - 16, cx + 16, cy - 16), fill=(59, 130, 246), width=1)
-        draw.text((cx - 64, cy - 6), "NO ACTIVE FEED", fill=(131, 150, 173))
-        draw.text(
-            (cx - 108, cy + 16),
-            "Start Webcam or Open Video File",
-            fill=(85, 102, 126),
-        )
-        self.photo = ImageTk.PhotoImage(image)
-        self.video_label.configure(image=self.photo)
+    def _show_latest_preview(self):
+        if self.closing:
+            return
+        self.root.after(25, self._show_latest_preview)
+        if (self.running and self.active_tab == "Live" and self._pending_preview
+                and self.video_label.winfo_viewable()):
+            frame, timestamp = self._pending_preview.pop()
+            self._update_frame(frame, timestamp)
 
-    def _update_frame(self, rgb, timestamp):
+    def _update_frame(self, frame, timestamp):
         if not self.running:
             return
+        self._preview_frame = (frame, timestamp)
         label_width = max(self.video_label.winfo_width(), 1)
         label_height = max(self.video_label.winfo_height(), 1)
-        resized_rgb = cv2.resize(rgb, (label_width, label_height), interpolation=cv2.INTER_LINEAR)
-        image = Image.fromarray(resized_rgb)
-        self.frame_size = (rgb.shape[1], rgb.shape[0])
-        self.displayed_frame_size = (label_width, label_height)
-        self.displayed_frame_offset = (0, 0)
+        height, width = frame.shape[:2]
+        self.frame_size = (width, height)
+        if self.fill_preview:
+            # Crop before enlarging so off-screen pixels never enter the display buffer.
+            scale = max(label_width / width, label_height / height)
+            cw = max(1, round(label_width / scale))
+            ch = max(1, round(label_height / scale))
+            left, top = (width - cw) // 2, (height - ch) // 2
+            self.preview_crop = (left / width, top / height, cw / width, ch / height)
+            frame = frame[top:top + ch, left:left + cw]
+            fit_width, fit_height = label_width, label_height
+        else:
+            self.preview_crop = (0, 0, 1, 1)
+            scale = min(label_width / width, label_height / height)
+            fit_width = max(1, round(width * scale))
+            fit_height = max(1, round(height * scale))
+        self.displayed_frame_size = (fit_width, fit_height)
+        # Zone clicks are relative to the centered image, excluding the margins.
+        self.displayed_frame_offset = ((label_width - fit_width) // 2,
+                                       (label_height - fit_height) // 2)
+        interpolation = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
+        # Convert color on the smaller side of the resize.
+        if scale > 1:
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            preview = cv2.resize(rgb, self.displayed_frame_size, interpolation=interpolation)
+        else:
+            small = cv2.resize(frame, self.displayed_frame_size, interpolation=interpolation)
+            preview = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+        image = Image.fromarray(preview)
         self.photo = ImageTk.PhotoImage(image)
         self.video_label.configure(image=self.photo)
         self.timestamp_label.configure(text=timestamp.strftime("%d %b %Y  •  %H:%M:%S"))
@@ -2732,6 +3024,8 @@ class CCTVDesktopApp:
     def _tick_clock(self):
         if self.closing:
             return
+        while not self._summary_results.empty():
+            self._handle_summary_result(self._summary_results.get())
         now = datetime.now().astimezone()
         self.clock_label.configure(text=now.strftime("%d %b %Y  %H:%M:%S %Z"))
         if self.running and self.stream_started_at is not None:
@@ -2805,6 +3099,8 @@ class CCTVDesktopApp:
             return
         self.event_list.configure(state="normal")
         self._insert_event_line(ts, category, message)
+        if int(self.event_list.index("end-1c").split(".")[0]) > 501:
+            self.event_list.delete("1.0", "2.0")
         self.event_list.see("end")
         self.event_list.configure(state="disabled")
 
@@ -2847,49 +3143,528 @@ class CCTVDesktopApp:
     def _open_summary_folder(self):
         folder = Path(self.summary_settings["output_directory"])
         folder.mkdir(parents=True, exist_ok=True)
+        date = self.current_recording_date_folder
+        if date and (folder / date).is_dir():
+            folder = folder / date
         self._open_path_with_os(folder)
+
+    def _create_big_folder_icon(self, size=(76, 62)):
+        w, h = size
+        scale = 3
+        cw, ch = w * scale, h * scale
+        img = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+
+        # Back folder tab and body
+        draw.rounded_rectangle(
+            [4, 6, int(cw * 0.44), int(ch * 0.45)],
+            radius=16,
+            fill=(29, 78, 216, 255),
+        )
+        draw.rounded_rectangle(
+            [4, int(ch * 0.17), cw - 4, ch - 6],
+            radius=20,
+            fill=(30, 64, 175, 255),
+        )
+
+        # Subtle document edge peeking from inside the folder
+        draw.rounded_rectangle(
+            [int(cw * 0.12), int(ch * 0.22), int(cw * 0.88), int(ch * 0.50)],
+            radius=10,
+            fill=(219, 234, 254, 235),
+        )
+
+        # Front folder flap
+        draw.rounded_rectangle(
+            [4, int(ch * 0.30), cw - 4, ch - 6],
+            radius=20,
+            fill=(59, 130, 246, 255),
+        )
+
+        # Top highlight strip on front flap
+        draw.rounded_rectangle(
+            [8, int(ch * 0.30), cw - 8, int(ch * 0.35)],
+            radius=8,
+            fill=(96, 165, 250, 255),
+        )
+
+        resample = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
+        img = img.resize((w, h), resample)
+        return ImageTk.PhotoImage(img)
+
+    def _bind_widget_tree(self, widget, sequence, callback):
+        widget.bind(sequence, callback)
+        for child in widget.winfo_children():
+            self._bind_widget_tree(child, sequence, callback)
+
+    def _set_card_background(self, widget, bg_color, skip_widgets=()):
+        if widget in skip_widgets:
+            return
+        try:
+            widget.configure(bg=bg_color)
+        except tk.TclError:
+            pass
+        for child in widget.winfo_children():
+            self._set_card_background(child, bg_color, skip_widgets=skip_widgets)
+
+    def _select_recording_folder(self, date_key):
+        self._selected_recording_folder = date_key
+        for key, info in self._folder_cards.items():
+            card = info["card"]
+            pills = info["pills"]
+            is_selected = key == date_key
+            bg = COLORS["panel_active"] if is_selected else COLORS["panel_light"]
+            border = COLORS["accent"] if is_selected else COLORS["border"]
+            card.configure(highlightbackground=border)
+            self._set_card_background(card, bg, skip_widgets=pills)
+
+    def _open_recording_folder(self, date_key):
+        self._selected_recording_folder = date_key
+        self.current_recording_date_folder = date_key
+        self._refresh_recordings_list()
+
+    def _on_recordings_folder_canvas_resize(self, event):
+        self.recordings_folder_canvas.itemconfigure(
+            self._recordings_canvas_window, width=event.width
+        )
+        self._layout_folder_cards(event.width)
+
+    def _layout_folder_cards(self, width=None):
+        if not self._folder_cards:
+            return
+        if width is None:
+            width = self.recordings_folder_canvas.winfo_width()
+        if width <= 1:
+            width = 960
+        cols = max(1, (width - 32) // 250)
+        self._folder_grid_cols = cols
+
+        for col in range(12):
+            self.recordings_folder_inner.grid_columnconfigure(
+                col, weight=(1 if col < cols else 0), uniform=("folder_col" if col < cols else "")
+            )
+
+        for idx, (_key, info) in enumerate(self._folder_cards.items()):
+            r, c = divmod(idx, cols)
+            info["card"].master.grid(row=r, column=c, sticky="nsew", padx=8, pady=8)
+
+    def _build_folder_card(self, parent, date_key, counts_meta, total_size_str, file_count):
+        is_selected = date_key == self._selected_recording_folder
+        card_bg = COLORS["panel_active"] if is_selected else COLORS["panel_light"]
+        border_col = COLORS["accent"] if is_selected else COLORS["border"]
+
+        shell, card = glass_panel(parent, card_bg, padding=6, radius=13)
+        card.configure(highlightthickness=1, highlightbackground=border_col,
+                       padx=9, pady=6, cursor="hand2")
+        pills = set()
+
+        top_row = tk.Frame(card, bg=card_bg)
+        top_row.pack(fill="x", pady=(0, 10))
+
+        icon_lbl = tk.Label(
+            top_row,
+            image=self._big_folder_icon,
+            bg=card_bg,
+        )
+        icon_lbl.pack(side="left")
+
+        count_pill = tk.Label(
+            top_row,
+            text=f"{file_count} item{'s' if file_count != 1 else ''}",
+            bg=COLORS["panel_hover"],
+            fg=COLORS["text_soft"],
+            font=("Segoe UI", 8, "bold"),
+            padx=8,
+            pady=3,
+        )
+        count_pill.pack(side="right", anchor="ne")
+        pills.add(count_pill)
+
+        tk.Label(
+            card,
+            text=date_key,
+            bg=card_bg,
+            fg=COLORS["text"],
+            font=("Segoe UI", 12, "bold"),
+            anchor="w",
+        ).pack(fill="x")
+
+        try:
+            subtitle = datetime.strptime(date_key, "%Y-%m-%d").strftime("%A, %b %d, %Y")
+        except ValueError:
+            subtitle = "Dated Summary Folder"
+        tk.Label(
+            card,
+            text=subtitle,
+            bg=card_bg,
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8),
+            anchor="w",
+        ).pack(fill="x", pady=(1, 8))
+
+        badges_row = tk.Frame(card, bg=card_bg)
+        badges_row.pack(fill="x", pady=(0, 10))
+        for label_text, pill_bg, pill_fg in counts_meta:
+            badge = tk.Label(
+                badges_row,
+                text=label_text,
+                bg=pill_bg,
+                fg=pill_fg,
+                font=("Segoe UI", 8, "bold"),
+                padx=7,
+                pady=2,
+            )
+            badge.pack(side="left", padx=(0, 6))
+            pills.add(badge)
+
+        footer = tk.Frame(card, bg=card_bg)
+        footer.pack(fill="x")
+        tk.Label(
+            footer,
+            text=f"Size: {total_size_str}",
+            bg=card_bg,
+            fg=COLORS["text_soft"],
+            font=("Segoe UI", 8, "bold"),
+            anchor="w",
+        ).pack(side="left")
+        tk.Label(
+            footer,
+            text="Double-click",
+            bg=card_bg,
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8),
+            anchor="e",
+        ).pack(side="right")
+
+        def on_enter(_e):
+            if self._selected_recording_folder != date_key:
+                card.configure(highlightbackground=COLORS["border_strong"])
+                self._set_card_background(card, COLORS["panel_hover"], skip_widgets=pills)
+
+        def on_leave(_e):
+            if self._selected_recording_folder != date_key:
+                card.configure(highlightbackground=COLORS["border"])
+                self._set_card_background(card, COLORS["panel_light"], skip_widgets=pills)
+
+        def on_wheel(e):
+            self.recordings_folder_canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
+
+        self._bind_widget_tree(card, "<Button-1>", lambda _e, k=date_key: self._select_recording_folder(k))
+        self._bind_widget_tree(card, "<Double-1>", lambda _e, k=date_key: self._open_recording_folder(k))
+        self._bind_widget_tree(card, "<MouseWheel>", on_wheel)
+        card.bind("<Enter>", on_enter)
+        card.bind("<Leave>", on_leave)
+
+        return card, pills
+
+    def _create_file_type_icon(self, kind, size=(44, 44)):
+        w, h = size
+        scale = 3
+        cw, ch = w * scale, h * scale
+        img = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+
+        palette = {
+            "video": ((30, 58, 138, 255), (59, 130, 246, 255)),
+            "pdf": ((127, 29, 29, 255), (239, 68, 68, 255)),
+            "text": ((6, 78, 59, 255), (16, 185, 129, 255)),
+            "image": ((76, 29, 149, 255), (168, 85, 247, 255)),
+            "other": ((30, 41, 59, 255), (100, 116, 139, 255)),
+        }
+        bg_col, border_col = palette.get(kind, palette["other"])
+
+        draw.rounded_rectangle(
+            [4, 4, cw - 4, ch - 4],
+            radius=28,
+            fill=bg_col,
+            outline=border_col,
+            width=4,
+        )
+
+        if kind == "video":
+            # Play triangle
+            draw.polygon(
+                [
+                    (int(cw * 0.39), int(ch * 0.30)),
+                    (int(cw * 0.39), int(ch * 0.70)),
+                    (int(cw * 0.71), int(ch * 0.50)),
+                ],
+                fill=(239, 246, 255, 255),
+            )
+        elif kind == "pdf":
+            # Document sheet with red/white accent bar
+            draw.rounded_rectangle(
+                [int(cw * 0.28), int(ch * 0.22), int(cw * 0.72), int(ch * 0.78)],
+                radius=10,
+                fill=(254, 242, 242, 245),
+            )
+            draw.rounded_rectangle(
+                [int(cw * 0.34), int(ch * 0.42), int(cw * 0.66), int(ch * 0.58)],
+                radius=6,
+                fill=(220, 38, 38, 255),
+            )
+        elif kind == "text":
+            # Document sheet with text lines
+            draw.rounded_rectangle(
+                [int(cw * 0.28), int(ch * 0.22), int(cw * 0.72), int(ch * 0.78)],
+                radius=10,
+                fill=(236, 253, 245, 245),
+            )
+            for y_frac, w_frac in ((0.38, 0.64), (0.50, 0.64), (0.62, 0.52)):
+                draw.rounded_rectangle(
+                    [int(cw * 0.36), int(ch * y_frac), int(cw * w_frac), int(ch * (y_frac + 0.06))],
+                    radius=3,
+                    fill=(16, 185, 129, 255),
+                )
+        elif kind == "image":
+            # Landscape frame with sun + mountain
+            draw.rounded_rectangle(
+                [int(cw * 0.24), int(ch * 0.26), int(cw * 0.76), int(ch * 0.74)],
+                radius=10,
+                outline=(243, 232, 255, 245),
+                width=5,
+            )
+            draw.ellipse(
+                [int(cw * 0.55), int(ch * 0.34), int(cw * 0.67), int(ch * 0.46)],
+                fill=(243, 232, 255, 255),
+            )
+            draw.polygon(
+                [
+                    (int(cw * 0.30), int(ch * 0.68)),
+                    (int(cw * 0.47), int(ch * 0.47)),
+                    (int(cw * 0.68), int(ch * 0.68)),
+                ],
+                fill=(216, 180, 254, 245),
+            )
+        else:
+            draw.rounded_rectangle(
+                [int(cw * 0.30), int(ch * 0.24), int(cw * 0.70), int(ch * 0.76)],
+                radius=10,
+                outline=(226, 232, 240, 240),
+                width=5,
+            )
+
+        resample = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
+        img = img.resize((w, h), resample)
+        return ImageTk.PhotoImage(img)
+
+    def _set_recording_file_filter(self, filter_key):
+        self._recording_file_filter = filter_key
+        self._refresh_recordings_list()
+
+    def _select_recording_file(self, path):
+        self._selected_recording_path = path
+        selected_key = str(path) if path is not None else None
+        for key, info in self._file_cards.items():
+            card = info["card"]
+            pills = info["pills"]
+            is_selected = key == selected_key
+            bg = COLORS["panel_active"] if is_selected else COLORS["panel_light"]
+            border = COLORS["accent"] if is_selected else COLORS["border"]
+            card.configure(highlightbackground=border)
+            self._set_card_background(card, bg, skip_widgets=pills)
+
+    def _handle_play_requests(self):
+        if self.closing:
+            return
+        while not self._play_requests.empty():
+            path, index, ready = self._play_requests.get()
+            if ready.set_running_or_notify_cancel():
+                self._play_summary(path, index, ready)
+        self.root.after(75, self._handle_play_requests)
+
+    def _play_summary(self, path, cue_index=None, ready=None):
+        try:
+            if self._player and self._player.window.winfo_exists():
+                self._player.close()
+            self._player = SummaryPlayer(self.root, path, cue_index)
+            if ready is not None:
+                ready.set_result(True)
+        except Exception as exc:
+            if ready is not None:
+                ready.set_exception(exc)
+                return
+            messagebox.showerror("Summary playback", str(exc), parent=self.root)
+
+    def _open_recording_file(self, path):
+        self._selected_recording_path = path
+        if path and path.exists():
+            if path.suffix.lower() == ".mp4":
+                self._play_summary(path)
+            else:
+                self._open_path_with_os(path)
+        else:
+            self._open_summary_folder()
+
+    def _download_single_recording_file(self, path):
+        if not path or not path.exists():
+            messagebox.showerror("Download Error", "The selected file could not be found.", parent=self.root)
+            return
+
+        ext = path.suffix.lower()
+        filetypes = [
+            ("PDF Summary", "*.pdf") if ext == ".pdf" else (("MP4 Video", "*.mp4") if ext == ".mp4" else ("Summary File", f"*{ext}")),
+            ("All Files", "*.*"),
+        ]
+
+        save_dest = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="Download Summary File",
+            initialfile=path.name,
+            defaultextension=ext,
+            filetypes=filetypes,
+        )
+        if not save_dest:
+            return
+
+        shutil.copy2(path, save_dest)
+        messagebox.showinfo(
+            "Download Complete",
+            f"Successfully downloaded:\n{Path(save_dest).name}\n\nSaved to:\n{save_dest}",
+            parent=self.root,
+        )
+        self._add_event(f"Downloaded summary file: {Path(save_dest).name}.", category="info")
+
+    def _build_file_card(self, parent, path, kind, type_label, pill_bg, pill_fg, size_str, mod_str):
+        is_selected = self._selected_recording_path == path
+        card_bg = COLORS["panel_active"] if is_selected else COLORS["panel_light"]
+        border_col = COLORS["accent"] if is_selected else COLORS["border"]
+
+        shell, card = glass_panel(parent, card_bg, padding=6, radius=13)
+        card.configure(highlightthickness=1, highlightbackground=border_col,
+                       padx=9, pady=6, cursor="hand2")
+        pills = set()
+
+        icon_lbl = tk.Label(
+            card,
+            image=self._file_type_icons.get(kind, self._file_type_icons["other"]),
+            bg=card_bg,
+        )
+        icon_lbl.pack(side="left", padx=(0, 14))
+
+        # Action buttons on right
+        actions = tk.Frame(card, bg=card_bg)
+        actions.pack(side="right", padx=(12, 0))
+        pills.add(actions)
+
+        dl_btn = GlassButton(
+            actions,
+            text="Download",
+            command=lambda p=path: self._download_single_recording_file(p),
+            bg=COLORS["panel_hover"],
+            fg=COLORS["text_soft"],
+            relief="flat",
+            font=("Segoe UI", 8, "bold"),
+            padx=10,
+            pady=5,
+            cursor="hand2",
+        )
+        dl_btn.pack(side="right", padx=(6, 0))
+        pills.add(dl_btn)
+
+        open_btn = GlassButton(
+            actions,
+            text={"video": "Play summary", "pdf": "View report"}.get(kind, "Open"),
+            command=lambda p=path: self._open_recording_file(p),
+            bg=COLORS["accent"],
+            fg="white",
+            relief="flat",
+            font=("Segoe UI", 8, "bold"),
+            padx=12,
+            pady=5,
+            cursor="hand2",
+        )
+        open_btn.pack(side="right")
+        pills.add(open_btn)
+
+        # File details in middle
+        info_col = tk.Frame(card, bg=card_bg)
+        info_col.pack(side="left", fill="both", expand=True)
+
+        tk.Label(
+            info_col,
+            text=path.name,
+            bg=card_bg,
+            fg=COLORS["text"],
+            font=("Segoe UI", 10, "bold"),
+            anchor="w",
+        ).pack(fill="x")
+
+        meta_row = tk.Frame(info_col, bg=card_bg)
+        meta_row.pack(fill="x", pady=(4, 0))
+
+        type_pill = tk.Label(
+            meta_row,
+            text=type_label,
+            bg=pill_bg,
+            fg=pill_fg,
+            font=("Segoe UI", 8, "bold"),
+            padx=8,
+            pady=2,
+        )
+        type_pill.pack(side="left", padx=(0, 10))
+        pills.add(type_pill)
+
+        tk.Label(
+            meta_row,
+            text=f"{size_str}   •   Modified {mod_str}",
+            bg=card_bg,
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8),
+            anchor="w",
+        ).pack(side="left")
+
+        def on_enter(_e):
+            if self._selected_recording_path != path:
+                card.configure(highlightbackground=COLORS["border_strong"])
+                self._set_card_background(card, COLORS["panel_hover"], skip_widgets=pills)
+
+        def on_leave(_e):
+            if self._selected_recording_path != path:
+                card.configure(highlightbackground=COLORS["border"])
+                self._set_card_background(card, COLORS["panel_light"], skip_widgets=pills)
+
+        def on_wheel(e):
+            self.recordings_files_canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
+
+        for w in (card, icon_lbl, info_col, meta_row):
+            w.bind("<Button-1>", lambda _e, p=path: self._select_recording_file(p))
+            w.bind("<Double-1>", lambda _e, p=path: self._open_recording_file(p))
+            w.bind("<MouseWheel>", on_wheel)
+        for child in info_col.winfo_children() + meta_row.winfo_children():
+            if child not in pills:
+                child.bind("<Button-1>", lambda _e, p=path: self._select_recording_file(p))
+                child.bind("<Double-1>", lambda _e, p=path: self._open_recording_file(p))
+                child.bind("<MouseWheel>", on_wheel)
+        card.bind("<Enter>", on_enter)
+        card.bind("<Leave>", on_leave)
+
+        return card, pills
 
     def _nav_back_to_date_folders(self):
         self.current_recording_date_folder = None
+        self._selected_recording_path = None
+        self._recording_file_filter = "all"
         self._refresh_recordings_list()
 
     def _open_selected_recording(self):
-        selected = self.recordings_tree.selection()
-        if not selected:
-            return
-        item_id = selected[0]
-
         if self.current_recording_date_folder is None:
-            date_key = self._recording_folder_keys.get(item_id)
-            if date_key:
-                self.current_recording_date_folder = date_key
-                self._refresh_recordings_list()
-        else:
-            path = self._recording_paths.get(item_id)
-            if path and path.exists():
-                if path.suffix.lower() == ".txt":
-                    pdf_file = convert_text_summary_to_pdf(path)
-                    if pdf_file and pdf_file.exists():
-                        path = pdf_file
-                self._open_path_with_os(path)
-            else:
-                self._open_summary_folder()
+            if self._selected_recording_folder:
+                self._open_recording_folder(self._selected_recording_folder)
+            return
+
+        if self._selected_recording_path is not None:
+            self._open_recording_file(self._selected_recording_path)
 
     def _download_selected_recording(self):
-        selected = self.recordings_tree.selection()
-        if not selected:
-            messagebox.showinfo(
-                "Download Summary",
-                "Please select a file or folder from the list to download.",
-                parent=self.root,
-            )
-            return
-
-        item_id = selected[0]
-
         if self.current_recording_date_folder is None:
-            date_key = self._recording_folder_keys.get(item_id)
+            date_key = self._selected_recording_folder
             if not date_key:
+                messagebox.showinfo(
+                    "Download Summary",
+                    "Please select a folder to download.",
+                    parent=self.root,
+                )
                 return
 
             target_dir = filedialog.askdirectory(
@@ -2899,170 +3674,141 @@ class CCTVDesktopApp:
             if not target_dir:
                 return
 
-            target_path = Path(target_dir) / f"CCTV_Summary_{date_key}"
+            target_path = Path(target_dir) / date_key
             target_path.mkdir(parents=True, exist_ok=True)
 
             folder = Path(self.summary_settings["output_directory"])
             files = [
                 p for p in folder.rglob("*")
-                if p.is_file() and not any(part.startswith(".") for part in p.relative_to(folder).parts)
+                if p.is_file() and p.suffix.lower() != ".txt" and not any(part.startswith(".") for part in p.relative_to(folder).parts)
             ]
 
             copied_count = 0
             for p in files:
-                stat = p.stat()
-                mod_dt = datetime.fromtimestamp(stat.st_mtime)
-                p_date = mod_dt.strftime("%Y-%m-%d")
-                for part in p.relative_to(folder).parts[:-1]:
-                    if len(part) == 10 and part.count("-") == 2:
-                        p_date = part
-                        break
+                p_date = self._recording_date(folder, p)
 
                 if p_date == date_key:
-                    if p.suffix.lower() == ".txt":
-                        pdf_f = convert_text_summary_to_pdf(p)
-                        if pdf_f and pdf_f.exists():
-                            shutil.copy2(pdf_f, target_path / pdf_f.name)
-                            copied_count += 1
-                    shutil.copy2(p, target_path / p.name)
+                    if p.resolve() != (target_path / p.name).resolve():
+                        shutil.copy2(p, target_path / p.name)
                     copied_count += 1
 
             messagebox.showinfo(
                 "Download Complete",
-                f"Successfully downloaded {copied_count} summary files (Video & Text/PDF) for {date_key} to:\n{target_path}",
+                f"Successfully downloaded {copied_count} summary files (Video & PDF) for {date_key} to:\n{target_path}",
                 parent=self.root,
             )
             self._add_event(f"Downloaded {copied_count} summaries for {date_key} to {target_path.name}.", category="info")
 
         else:
-            path = self._recording_paths.get(item_id)
-            if not path or not path.exists():
-                messagebox.showerror("Download Error", "The selected file could not be found.", parent=self.root)
+            path = self._selected_recording_path
+            if not path:
+                messagebox.showinfo(
+                    "Download Summary",
+                    "Please select a file from the list to download.",
+                    parent=self.root,
+                )
                 return
-
-            if path.suffix.lower() == ".txt":
-                pdf_f = convert_text_summary_to_pdf(path)
-                if pdf_f and pdf_f.exists():
-                    path = pdf_f
-
-            ext = path.suffix.lower()
-            filetypes = [
-                ("PDF Summary", "*.pdf") if ext == ".pdf" else (("MP4 Video", "*.mp4") if ext == ".mp4" else ("Summary File", f"*{ext}")),
-                ("All Files", "*.*"),
-            ]
-
-            save_dest = filedialog.asksaveasfilename(
-                parent=self.root,
-                title="Download Summary File",
-                initialfile=path.name,
-                defaultextension=ext,
-                filetypes=filetypes,
-            )
-            if not save_dest:
-                return
-
-            shutil.copy2(path, save_dest)
-            messagebox.showinfo(
-                "Download Complete",
-                f"Successfully downloaded:\n{Path(save_dest).name}\n\nSaved to:\n{save_dest}",
-                parent=self.root,
-            )
-            self._add_event(f"Downloaded summary file: {Path(save_dest).name}.", category="info")
+            self._download_single_recording_file(path)
 
     def _download_both_summaries(self):
-        selected = self.recordings_tree.selection()
         folder = Path(self.summary_settings["output_directory"])
         if not folder.exists():
             messagebox.showinfo("Download", "No summary output folder found.", parent=self.root)
             return
 
         date_key = self.current_recording_date_folder
-        if date_key is None and selected:
-            date_key = self._recording_folder_keys.get(selected[0])
+        if date_key is None:
+            date_key = self._selected_recording_folder
 
-        title_msg = f"Choose folder to save Video and Text/PDF summaries for {date_key}" if date_key else "Choose folder to save Video and Text/PDF summaries"
+        title_msg = f"Choose folder to save Video and PDF summaries for {date_key}" if date_key else "Choose folder to save Video and PDF summaries"
         target_dir = filedialog.askdirectory(parent=self.root, title=title_msg)
         if not target_dir:
             return
 
         target_path = Path(target_dir)
         if date_key:
-            target_path = target_path / f"CCTV_Summaries_{date_key}"
+            target_path = target_path / date_key
             target_path.mkdir(parents=True, exist_ok=True)
 
         files = [
             p for p in folder.rglob("*")
-            if p.is_file() and not any(part.startswith(".") for part in p.relative_to(folder).parts)
+            if p.is_file() and p.suffix.lower() != ".txt" and not any(part.startswith(".") for part in p.relative_to(folder).parts)
         ]
 
         copied_count = 0
         for p in files:
-            stat = p.stat()
-            mod_dt = datetime.fromtimestamp(stat.st_mtime)
-            p_date = mod_dt.strftime("%Y-%m-%d")
-            for part in p.relative_to(folder).parts[:-1]:
-                if len(part) == 10 and part.count("-") == 2:
-                    p_date = part
-                    break
+            p_date = self._recording_date(folder, p)
 
             if date_key is None or p_date == date_key:
-                if p.suffix.lower() == ".txt":
-                    pdf_f = convert_text_summary_to_pdf(p)
-                    if pdf_f and pdf_f.exists():
-                        shutil.copy2(pdf_f, target_path / pdf_f.name)
-                        copied_count += 1
-                shutil.copy2(p, target_path / p.name)
+                destination = target_path if date_key else target_path / p_date
+                destination.mkdir(parents=True, exist_ok=True)
+                if p.resolve() != (destination / p.name).resolve():
+                    shutil.copy2(p, destination / p.name)
                 copied_count += 1
 
         if copied_count:
             messagebox.showinfo(
                 "Download Complete",
-                f"Successfully downloaded {copied_count} video and text/PDF summary files to:\n{target_path}",
+                f"Successfully downloaded {copied_count} video and PDF summary files to:\n{target_path}",
                 parent=self.root,
             )
             self._add_event(f"Downloaded {copied_count} video & PDF summary files to {target_path.name}.", category="info")
         else:
             messagebox.showinfo("Download", "No summary files found to download.", parent=self.root)
 
+    @staticmethod
+    def _recording_date(folder, path):
+        for prefix in ("daily_summary_", "session_summary_", "summary_"):
+            if path.name.startswith(prefix):
+                try:
+                    return datetime.strptime(path.name[len(prefix):][:8], "%Y%m%d").date().isoformat()
+                except ValueError:
+                    break
+        for part in path.relative_to(folder).parts[:-1]:
+            if len(part) == 10 and part.count("-") == 2:
+                return part
+        return datetime.fromtimestamp(path.stat().st_mtime).date().isoformat()
+
     def _refresh_recordings_list(self):
         folder = Path(self.summary_settings["output_directory"])
-        for item in self.recordings_tree.get_children():
-            self.recordings_tree.delete(item)
+        for child in self.recordings_folder_inner.winfo_children():
+            child.destroy()
+        for child in self.recordings_files_inner.winfo_children():
+            child.destroy()
+        for child in self.recordings_filter_bar.winfo_children():
+            child.destroy()
         self._recording_paths.clear()
         self._recording_folder_keys.clear()
+        self._folder_cards.clear()
+        self._file_cards.clear()
 
         if self.current_recording_date_folder is None:
             self.recordings_back_btn.pack_forget()
+            self.recordings_files_view.pack_forget()
+            self.recordings_folder_view.pack(fill="both", expand=True)
             self.recordings_path_label.configure(
                 text=f"Folder: {folder}  •  Double-click a Dated Folder to view video & PDF summaries"
             )
         else:
             self.recordings_back_btn.pack(side="left", padx=(16, 0))
+            self.recordings_folder_view.pack_forget()
+            self.recordings_files_view.pack(fill="both", expand=True)
             self.recordings_path_label.configure(
-                text=f"Folder: {folder} / 📁 {self.current_recording_date_folder}"
+                text=f"Folder: {folder}  /  {self.current_recording_date_folder}"
             )
-
-        if not folder.exists():
-            return
 
         # Gather all recording files excluding hidden temporary work directories
         files = []
-        for p in folder.rglob("*"):
-            if p.is_file() and not any(part.startswith(".") for part in p.relative_to(folder).parts):
-                files.append(p)
+        if folder.exists():
+            for p in folder.rglob("*"):
+                if p.is_file() and p.suffix.lower() != ".txt" and not any(part.startswith(".") for part in p.relative_to(folder).parts):
+                    files.append(p)
 
         # Group files into Dated Folders (YYYY-MM-DD)
         date_groups = {}
         for path in files:
             stat = path.stat()
-            mod_dt = datetime.fromtimestamp(stat.st_mtime)
-            date_key = mod_dt.strftime("%Y-%m-%d")
-
-            # Check if any parent folder in relative path matches YYYY-MM-DD format
-            for part in path.relative_to(folder).parts[:-1]:
-                if len(part) == 10 and part.count("-") == 2:
-                    date_key = part
-                    break
+            date_key = self._recording_date(folder, path)
 
             if date_key not in date_groups:
                 date_groups[date_key] = []
@@ -3072,108 +3818,167 @@ class CCTVDesktopApp:
         sorted_dates = sorted(date_groups.keys(), reverse=True)
 
         if self.current_recording_date_folder is None:
-            # Table setup for Root Dated Folders
-            self.recordings_tree.configure(show="headings")
-            self.recordings_tree.heading("name", text="Dated Folder", anchor="w")
-            self.recordings_tree.column("name", width=340, anchor="w")
-            self.recordings_tree.heading("type", text="Contents", anchor="w")
-            self.recordings_tree.column("type", width=260, anchor="w")
-            self.recordings_tree.heading("size", text="Total Size", anchor="w")
-            self.recordings_tree.column("size", width=120, anchor="w")
-            self.recordings_tree.heading("modified", text="Date", anchor="w")
-            self.recordings_tree.column("modified", width=180, anchor="w")
+            if not sorted_dates:
+                self._selected_recording_folder = None
+                empty = tk.Frame(self.recordings_folder_inner, bg=COLORS["panel"], pady=64)
+                empty.pack(fill="both", expand=True)
+                tk.Label(empty, image=self._big_folder_icon, bg=COLORS["panel"]).pack(pady=(0, 12))
+                tk.Label(
+                    empty,
+                    text="No Dated Summary Folders Yet",
+                    bg=COLORS["panel"],
+                    fg=COLORS["text"],
+                    font=("Segoe UI", 12, "bold"),
+                ).pack()
+                tk.Label(
+                    empty,
+                    text="Processed video and PDF summaries will appear here organized by date.",
+                    bg=COLORS["panel"],
+                    fg=COLORS["muted"],
+                    font=("Segoe UI", 9),
+                ).pack(pady=(4, 0))
+                return
 
+            if self._selected_recording_folder not in date_groups:
+                self._selected_recording_folder = sorted_dates[0]
+
+            self.recordings_folder_inner.configure(padx=12, pady=12)
             for date_key in sorted_dates:
                 date_files = date_groups[date_key]
                 v_count = sum(1 for p, _, _ in date_files if p.suffix.lower() in (".mp4", ".avi", ".mkv", ".mov"))
-                p_count = sum(1 for p, _, _ in date_files if p.suffix.lower() in (".pdf", ".txt", ".json", ".log"))
+                p_count = sum(1 for p, _, _ in date_files if p.suffix.lower() == ".pdf")
                 img_count = sum(1 for p, _, _ in date_files if p.suffix.lower() in (".png", ".jpg", ".jpeg"))
 
-                counts = []
+                counts_meta = []
                 if v_count:
-                    counts.append(f"{v_count} video summary")
+                    counts_meta.append((f"{v_count} Video", "#172554", "#93c5fd"))
                 if p_count:
-                    counts.append(f"{p_count} PDF summary")
+                    counts_meta.append((f"{p_count} PDF", COLORS["green_bg"], "#6ee7b7"))
                 if img_count:
-                    counts.append(f"{img_count} snapshot")
-                if not counts:
-                    counts.append(f"{len(date_files)} files")
+                    counts_meta.append((f"{img_count} Snapshot", COLORS["yellow_bg"], "#fcd34d"))
+                if not counts_meta:
+                    counts_meta.append((f"{len(date_files)} Files", COLORS["panel_hover"], COLORS["text_soft"]))
 
-                content_str = ", ".join(counts)
                 total_bytes = sum(st.st_size for _, st, _ in date_files)
                 size_mb = total_bytes / (1024.0 * 1024.0)
                 total_size_str = (
                     f"{size_mb:.2f} MB" if size_mb >= 1.0 else f"{total_bytes / 1024.0:.1f} KB"
                 )
 
-                item_id = self.recordings_tree.insert(
-                    "",
-                    "end",
-                    values=(
-                        f"📁  {date_key}",
-                        content_str,
-                        total_size_str,
-                        date_key,
-                    ),
+                card, pills = self._build_folder_card(
+                    self.recordings_folder_inner,
+                    date_key,
+                    counts_meta,
+                    total_size_str,
+                    len(date_files),
                 )
-                self._recording_folder_keys[item_id] = date_key
+                self._folder_cards[date_key] = {"card": card, "pills": pills}
+                self._recording_folder_keys[date_key] = date_key
+
+            self._layout_folder_cards()
+            self.recordings_folder_canvas.yview_moveto(0)
         else:
-            # Table setup for Inside a Date Folder
             date_key = self.current_recording_date_folder
             date_files = sorted(date_groups.get(date_key, []), key=lambda x: x[2], reverse=True)
 
-            self.recordings_tree.configure(show="headings")
-            self.recordings_tree.heading("name", text="Summary / File Name", anchor="w")
-            self.recordings_tree.column("name", width=420, anchor="w")
-            self.recordings_tree.heading("type", text="Type", anchor="w")
-            self.recordings_tree.column("type", width=180, anchor="w")
-            self.recordings_tree.heading("size", text="Size", anchor="w")
-            self.recordings_tree.column("size", width=110, anchor="w")
-            self.recordings_tree.heading("modified", text="Modified", anchor="w")
-            self.recordings_tree.column("modified", width=180, anchor="w")
-
+            # Classify files and compute counts for filter pills
+            classified = []
+            kind_counts = {"all": len(date_files), "final": 0, "video": 0, "pdf": 0, "text": 0, "image": 0}
+            total_bytes = 0
             for path, stat, mtime in date_files:
-                file_size_kb = stat.st_size / 1024.0
-                file_size_str = (
-                    f"{file_size_kb / 1024.0:.2f} MB"
-                    if file_size_kb >= 1024
-                    else f"{file_size_kb:.1f} KB"
-                )
-                mod_str = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
+                total_bytes += stat.st_size
                 ext = path.suffix.upper().lstrip(".") or "FILE"
-
                 if ext == "PDF":
-                    type_desc = "📕 PDF Summary Report"
+                    kind = "pdf"
+                    type_label = "PDF Summary Report"
+                    pill_bg, pill_fg = COLORS["red_bg"], "#fca5a5"
                 elif ext in ("MP4", "AVI", "MKV", "MOV"):
-                    type_desc = "🎥 Video Summary"
+                    kind = "video"
+                    type_label = "Video Summary"
+                    pill_bg, pill_fg = "#172554", "#93c5fd"
                 elif ext in ("TXT", "LOG", "JSON"):
-                    type_desc = "📄 Text Report (opens PDF)"
+                    kind = "text"
+                    type_label = "Text Report"
+                    pill_bg, pill_fg = COLORS["green_bg"], "#6ee7b7"
                 elif ext in ("PNG", "JPG", "JPEG"):
-                    type_desc = "🖼️ Snapshot Image"
+                    kind = "image"
+                    type_label = "Snapshot Image"
+                    pill_bg, pill_fg = "#2e1065", "#d8b4fe"
                 else:
-                    type_desc = f"📁 {ext} File"
+                    kind = "other"
+                    type_label = f"{ext} File"
+                    pill_bg, pill_fg = COLORS["panel_hover"], COLORS["text_soft"]
+                if path.name.startswith(("daily_summary_", "session_summary_")):
+                    kind_counts["final"] += 1
+                    type_label = f"{path.name.split('_')[0].title()} summary ({ext})"
+                if kind in kind_counts:
+                    kind_counts[kind] += 1
+                classified.append((path, stat, mtime, kind, type_label, pill_bg, pill_fg))
 
-                item_id = self.recordings_tree.insert(
-                    "",
-                    "end",
-                    values=(f"{path.name}", type_desc, file_size_str, mod_str),
-                )
-                self._recording_paths[item_id] = path
-            total_size_str = (
-                f"{size_mb:.2f} MB" if size_mb >= 1.0 else f"{total_bytes / 1024.0:.1f} KB"
+            # Build filter pills bar
+            filter_defs = [
+                ("all", f"All ({kind_counts['all']})"),
+                ("final", f"Final ({kind_counts['final']})"),
+                ("video", f"Videos ({kind_counts['video']})"),
+                ("pdf", f"PDFs ({kind_counts['pdf']})"),
+                ("text", f"Text ({kind_counts['text']})"),
+                ("image", f"Snapshots ({kind_counts['image']})"),
+            ]
+            for f_key, f_label in filter_defs:
+                if f_key != "all" and kind_counts[f_key] == 0:
+                    continue
+                is_active = self._recording_file_filter == f_key
+                GlassButton(
+                    self.recordings_filter_bar,
+                    text=f_label,
+                    command=lambda k=f_key: self._set_recording_file_filter(k),
+                    bg=COLORS["accent"] if is_active else COLORS["panel_hover"],
+                    fg="white" if is_active else COLORS["text_soft"],
+                    relief="flat",
+                    font=("Segoe UI", 8, "bold"),
+                    padx=12,
+                    pady=4,
+                    cursor="hand2",
+                ).pack(side="left", padx=(0, 6))
+
+            total_mb = total_bytes / (1024.0 * 1024.0)
+            folder_size_str = (
+                f"{total_mb:.2f} MB" if total_mb >= 1.0 else f"{total_bytes / 1024.0:.1f} KB"
             )
+            tk.Label(
+                self.recordings_filter_bar,
+                text=f"{len(date_files)} item{'s' if len(date_files) != 1 else ''}  •  {folder_size_str}",
+                bg=COLORS["panel_light"],
+                fg=COLORS["muted"],
+                font=("Segoe UI", 8, "bold"),
+            ).pack(side="right")
 
-            # Insert Dated Folder parent node
-            folder_node = self.recordings_tree.insert(
-                "",
-                "end",
-                text=f"📁  {date_key}  ({len(date_files)} file{'s' if len(date_files) > 1 else ''})",
-                values=(f"Folder {date_key}", "FOLDER", total_size_str, date_key),
-                open=True,
-            )
+            visible_files = [
+                item for item in classified
+                if self._recording_file_filter == "all" or item[3] == self._recording_file_filter
+                or (self._recording_file_filter == "final" and
+                    item[0].name.startswith(("daily_summary_", "session_summary_")))
+            ]
 
-            # Insert child file items inside the dated folder
-            for path, stat, mtime in date_files:
+            if not visible_files:
+                self._selected_recording_path = None
+                empty = tk.Frame(self.recordings_files_inner, bg=COLORS["panel"], pady=48)
+                empty.pack(fill="both", expand=True)
+                tk.Label(
+                    empty,
+                    text="No matching files in this folder",
+                    bg=COLORS["panel"],
+                    fg=COLORS["muted"],
+                    font=("Segoe UI", 10),
+                ).pack()
+                return
+
+            visible_paths = [item[0] for item in visible_files]
+            if self._selected_recording_path not in visible_paths:
+                self._selected_recording_path = visible_paths[0]
+
+            self.recordings_files_inner.configure(padx=14, pady=12)
+            for path, stat, mtime, kind, type_label, pill_bg, pill_fg in visible_files:
                 file_size_kb = stat.st_size / 1024.0
                 file_size_str = (
                     f"{file_size_kb / 1024.0:.2f} MB"
@@ -3181,21 +3986,183 @@ class CCTVDesktopApp:
                     else f"{file_size_kb:.1f} KB"
                 )
                 mod_str = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
-                ext = path.suffix.upper().lstrip(".") or "FILE"
-
-                icon = (
-                    "🎥"
-                    if ext in ("MP4", "AVI", "MKV", "MOV")
-                    else ("🖼️" if ext in ("PNG", "JPG", "JPEG") else "📄")
+                card, pills = self._build_file_card(
+                    self.recordings_files_inner,
+                    path,
+                    kind,
+                    type_label,
+                    pill_bg,
+                    pill_fg,
+                    file_size_str,
+                    mod_str,
                 )
+                card.master.pack(fill="x", pady=(0, 8))
+                self._file_cards[str(path)] = {"card": card, "pills": pills, "path": path}
+                self._recording_paths[str(path)] = path
 
-                file_item = self.recordings_tree.insert(
-                    folder_node,
-                    "end",
-                    text=f"{icon} {path.name}",
-                    values=(path.name, ext, file_size_str, mod_str),
+            self.recordings_files_canvas.yview_moveto(0)
+
+    def _set_analytics_filter(self, filter_key):
+        self._analytics_filter = filter_key
+        self._render_analytics_table()
+
+    def _create_donut_chart_photo(self, slices, total_val, size=128):
+        scale = 3
+        cs = size * scale
+        img = Image.new("RGBA", (cs, cs), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+
+        pad = 12
+        bbox = [pad, pad, cs - pad, cs - pad]
+        hole_pad = int(cs * 0.27)
+        hole_bbox = [hole_pad, hole_pad, cs - hole_pad, cs - hole_pad]
+
+        if total_val <= 0:
+            draw.ellipse(bbox, fill=(30, 41, 59, 255))
+        else:
+            start_angle = -90.0
+            for _label, value, hex_color in slices:
+                if value <= 0:
+                    continue
+                sweep = (value / total_val) * 360.0
+                draw.pieslice(bbox, start=start_angle, end=start_angle + sweep, fill=hex_color)
+                start_angle += sweep
+
+        panel_rgb = tuple(int(COLORS["panel"].lstrip("#")[i:i + 2], 16) for i in (0, 2, 4)) + (255,)
+        draw.ellipse(hole_bbox, fill=panel_rgb)
+
+        resample = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
+        img = img.resize((size, size), resample)
+        return ImageTk.PhotoImage(img)
+
+    def _draw_analytics_charts(self):
+        counts = self._analytics_counts or {}
+        bars = [
+            ("Accidents", counts.get("accident", 0), COLORS["red"]),
+            ("Illegal Parking", counts.get("illegal_parking", 0), COLORS["orange"]),
+            ("Zone Entries", counts.get("unauthorized_entry", 0), COLORS["magenta"]),
+            ("Group Forming", counts.get("group_forming", 0), COLORS["cyan"]),
+        ]
+        total_val = sum(v for _, v, _ in bars)
+
+        # Horizontal bar chart
+        canvas = self.analytics_canvas
+        canvas.delete("all")
+        w = max(canvas.winfo_width(), 360)
+        max_val = max([val for _, val, _ in bars] + [1])
+        label_w = 116
+        right_pad = 86
+        bar_area = max(80, w - label_w - right_pad)
+        y = 10
+        for label, value, color in bars:
+            pct = (value / total_val * 100.0) if total_val > 0 else 0.0
+            canvas.create_text(
+                0, y + 10, text=label, fill=COLORS["text_soft"],
+                font=("Segoe UI", 9, "bold"), anchor="w",
+            )
+            canvas.create_rectangle(
+                label_w, y + 2, label_w + bar_area, y + 20,
+                fill=COLORS["panel_light"], outline="",
+            )
+            fill_w = int((value / max_val) * bar_area) if value > 0 else 0
+            if fill_w > 0:
+                canvas.create_rectangle(
+                    label_w, y + 2, label_w + max(6, fill_w), y + 20,
+                    fill=color, outline="",
                 )
-                self._recording_paths[file_item] = path
+            canvas.create_text(
+                label_w + bar_area + 10, y + 11,
+                text=f"{value}  ({pct:.0f}%)",
+                fill=COLORS["text"], font=("Segoe UI", 9, "bold"), anchor="w",
+            )
+            y += 33
+
+        # Donut chart + legend
+        self._analytics_donut_photo = self._create_donut_chart_photo(bars, total_val, size=124)
+        self.analytics_donut_label.configure(image=self._analytics_donut_photo)
+
+        for child in self.analytics_legend_frame.winfo_children():
+            child.destroy()
+        for label, value, color in bars:
+            pct = (value / total_val * 100.0) if total_val > 0 else 0.0
+            row = tk.Frame(self.analytics_legend_frame, bg=COLORS["panel"])
+            row.pack(fill="x", pady=3)
+            tk.Label(
+                row, text="●", bg=COLORS["panel"], fg=color, font=("Segoe UI", 10)
+            ).pack(side="left", padx=(0, 6))
+            tk.Label(
+                row, text=label, bg=COLORS["panel"], fg=COLORS["text_soft"],
+                font=("Segoe UI", 9), anchor="w"
+            ).pack(side="left")
+            tk.Label(
+                row, text=f"{value} ({pct:.0f}%)", bg=COLORS["panel"], fg=COLORS["text"],
+                font=("Segoe UI", 9, "bold"), anchor="e"
+            ).pack(side="right")
+
+    def _render_analytics_table(self):
+        for child in self.analytics_filter_bar.winfo_children():
+            child.destroy()
+
+        events = self._analytics_events
+        counts = self._analytics_counts
+        total_events = len(events)
+        filter_defs = [
+            ("all", f"All ({total_events})"),
+            ("accident", f"Accidents ({counts.get('accident', 0)})"),
+            ("illegal_parking", f"Parking ({counts.get('illegal_parking', 0)})"),
+            ("unauthorized_entry", f"Zone ({counts.get('unauthorized_entry', 0)})"),
+            ("group_forming", f"Group ({counts.get('group_forming', 0)})"),
+        ]
+        for f_key, f_label in filter_defs:
+            is_active = self._analytics_filter == f_key
+            GlassButton(
+                self.analytics_filter_bar,
+                text=f_label,
+                command=lambda k=f_key: self._set_analytics_filter(k),
+                bg=COLORS["accent"] if is_active else COLORS["panel_hover"],
+                fg="white" if is_active else COLORS["text_soft"],
+                relief="flat",
+                font=("Segoe UI", 8, "bold"),
+                padx=11,
+                pady=4,
+                cursor="hand2",
+            ).pack(side="left", padx=(0, 6))
+
+        filtered = [
+            ev for ev in events
+            if self._analytics_filter == "all" or ev["event_type"] == self._analytics_filter
+        ]
+        tk.Label(
+            self.analytics_filter_bar,
+            text=f"Showing {len(filtered)} of {total_events} events",
+            bg=COLORS["panel_light"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="right")
+
+        type_labels = {
+            "accident": "Accident",
+            "illegal_parking": "Illegal Parking",
+            "unauthorized_entry": "Unauthorized Entry",
+            "group_forming": "Group Forming",
+        }
+        for item in self.analytics_tree.get_children():
+            self.analytics_tree.delete(item)
+        for ev in filtered:
+            ev_type = ev["event_type"]
+            tag = (ev_type,) if ev_type in type_labels else ()
+            self.analytics_tree.insert(
+                "", "end",
+                values=(
+                    ev["timestamp"],
+                    type_labels.get(ev_type, ev_type),
+                    str(ev["severity"]).upper(),
+                    ev["title"],
+                    ev["zone"] or "—",
+                    ev["details"],
+                ),
+                tags=tag,
+            )
 
     def _refresh_analytics_page(self):
         counts = {
@@ -3212,60 +4179,24 @@ class CCTVDesktopApp:
             except sqlite3.Error:
                 pass
 
+        total_incidents = sum(counts.get(k, 0) for k in ("accident", "illegal_parking", "unauthorized_entry", "group_forming"))
+        self._analytics_counts = counts
+        self._analytics_events = events
+
         for key, lbl in self.analytics_kpis.items():
-            lbl.configure(text=str(counts.get(key, 0)))
+            val = total_incidents if key == "total" else counts.get(key, 0)
+            lbl.configure(text=str(val))
+            sub = self.analytics_kpi_subs.get(key)
+            if sub is not None:
+                if key == "total":
+                    sub.configure(text=f"{len(events)} recent logged")
+                else:
+                    pct = (val / total_incidents * 100.0) if total_incidents > 0 else 0.0
+                    sub.configure(text=f"{pct:.0f}% of total")
 
-        # Draw horizontal bar chart
-        canvas = self.analytics_canvas
-        canvas.delete("all")
-        canvas.update_idletasks()
-        w = max(canvas.winfo_width(), 400)
-        bars = [
-            ("Accidents", counts.get("accident", 0), COLORS["red"]),
-            ("Illegal Parking", counts.get("illegal_parking", 0), COLORS["orange"]),
-            ("Zone Entries", counts.get("unauthorized_entry", 0), COLORS["magenta"]),
-            ("Group Forming", counts.get("group_forming", 0), COLORS["cyan"]),
-        ]
-        max_val = max([val for _, val, _ in bars] + [1])
-        label_w = 120
-        right_pad = 60
-        bar_area = max(80, w - label_w - right_pad)
-        y = 14
-        for label, value, color in bars:
-            canvas.create_text(
-                0, y + 8, text=label, fill=COLORS["text_soft"],
-                font=("Segoe UI", 9), anchor="w",
-            )
-            canvas.create_rectangle(
-                label_w, y, label_w + bar_area, y + 16,
-                fill=COLORS["panel_light"], outline="",
-            )
-            fill_w = int((value / max_val) * bar_area) if value > 0 else 0
-            if fill_w > 0:
-                canvas.create_rectangle(
-                    label_w, y, label_w + max(4, fill_w), y + 16,
-                    fill=color, outline="",
-                )
-            canvas.create_text(
-                label_w + bar_area + 10, y + 8, text=str(value),
-                fill=COLORS["text"], font=("Segoe UI", 9, "bold"), anchor="w",
-            )
-            y += 26
-
-        for item in self.analytics_tree.get_children():
-            self.analytics_tree.delete(item)
-        for ev in events:
-            self.analytics_tree.insert(
-                "", "end",
-                values=(
-                    ev["timestamp"],
-                    ev["event_type"],
-                    ev["severity"],
-                    ev["title"],
-                    ev["zone"] or "—",
-                    ev["details"],
-                ),
-            )
+        self.analytics_canvas.update_idletasks()
+        self._draw_analytics_charts()
+        self._render_analytics_table()
 
     def _export_db_csv(self):
         if self.group_database is None:
@@ -3302,9 +4233,14 @@ class CCTVDesktopApp:
 
     def _on_close(self):
         self.closing = True
+        if self._listener:
+            self._listener.shutdown()
+            self._listener.server_close()
+        if self._player and self._player.window.winfo_exists():
+            self._player.close()
         self.running = False
         self.stream_started_at = None
-        self.camera.release()
+        self._pending_preview.clear()
         self._stop_summary_recorder(wait=True)
         self.root.destroy()
 
